@@ -164,6 +164,7 @@ def profile(
 ):
     handler_collection = {}
     types_collection = set()
+    visited_modules = set()
     if custom_ops is None:
         custom_ops = {}
     if report_missing:
@@ -171,6 +172,10 @@ def profile(
         verbose = True
 
     def add_hooks(m: nn.Module):
+        if m in visited_modules:
+            return
+        visited_modules.add(m)
+
         m.register_buffer("total_ops", torch.zeros(1, dtype=torch.float64))
         m.register_buffer("total_params", torch.zeros(1, dtype=torch.float64))
 
@@ -211,7 +216,12 @@ def profile(
     with torch.no_grad():
         model(*inputs)
 
+    counted_modules = set()
+
     def dfs_count(module: nn.Module, prefix="\t") -> (int, int):
+        if module in counted_modules:
+            return 0, 0, {}
+        counted_modules.add(module)
         total_ops, total_params = module.total_ops.item(), 0
         ret_dict = {}
         for n, m in module.named_children():
@@ -223,7 +233,11 @@ def profile(
             if m in handler_collection and not isinstance(
                 m, (nn.Sequential, nn.ModuleList)
             ):
-                m_ops, m_params = m.total_ops.item(), m.total_params.item()
+                if m in counted_modules:
+                    m_ops, m_params = 0, 0
+                else:
+                    counted_modules.add(m)
+                    m_ops, m_params = m.total_ops.item(), m.total_params.item()
             else:
                 m_ops, m_params, next_dict = dfs_count(m, prefix=prefix + "\t")
             ret_dict[n] = (m_ops, m_params, next_dict)

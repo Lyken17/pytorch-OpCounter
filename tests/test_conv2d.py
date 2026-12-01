@@ -51,3 +51,35 @@ class TestUtils:
             flops, params = profile(net, inputs=(data, ))
             print(flops, params)
             assert flops == n * out_c * oh * ow // g * in_c * kh * kw , f"{flops} v.s. {n * out_c * oh * ow // g * in_c * kh * kw}"
+
+    def test_conv_unbatched(self):
+        cases = [
+            (
+                nn.Conv1d(32, 32, kernel_size=3, padding=4, stride=2, bias=True),
+                (32, 128),
+            ),
+            (
+                nn.Conv2d(
+                    3, 12, kernel_size=5, padding=1, stride=2, groups=3, bias=True
+                ),
+                (3, 32, 48),
+            ),
+            (
+                nn.Conv3d(
+                    4, 8, kernel_size=3, padding=1, stride=1, groups=2, bias=False
+                ),
+                (4, 6, 8, 10),
+            ),
+            (
+                nn.ConvTranspose2d(4, 8, kernel_size=3, stride=2, groups=2, bias=True),
+                (4, 16, 24),
+            ),
+        ]
+        for net, shape in cases:
+            unbatched = torch.ones(*shape)
+            batched = unbatched.unsqueeze(0)
+            batched_macs, _ = profile(net, inputs=(batched,), verbose=False)
+            unbatched_macs, _ = profile(net, inputs=(unbatched,), verbose=False)
+            assert unbatched_macs == batched_macs, (
+                f"{net}: {unbatched_macs} v.s. {batched_macs}"
+            )

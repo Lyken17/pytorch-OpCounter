@@ -212,6 +212,10 @@ def profile(
         model(*inputs)
 
     def dfs_count(module: nn.Module, prefix="\t") -> (int, int):
+        if module in handler_collection and not isinstance(
+            module, (nn.Sequential, nn.ModuleList)
+        ):
+            return module.total_ops.item(), module.total_params.item(), {}
         total_ops, total_params = module.total_ops.item(), 0
         ret_dict = {}
         for n, m in module.named_children():

@@ -1,18 +1,17 @@
 # Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
 
 import logging
+from math import prod
 
 import torch
 from torch import nn
 from torch.nn.modules.conv import _ConvNd
 
 from thop.vision.calc_func import (
-    calculate_conv2d_flops,
     calculate_linear,
     calculate_norm,
     calculate_softmax,
     calculate_zero_ops,
-    l_prod,
 )
 
 multiply_adds = 1
@@ -30,39 +29,9 @@ def count_embedding(m, x, y):
 
 
 def count_convNd(m: _ConvNd, x, y: torch.Tensor):
-    """Calculate and add the number of convolutional operations (FLOPs) for a ConvNd layer to the model's total ops."""
-    x = x[0]
-
-    m.total_ops += calculate_conv2d_flops(
-        input_size=list(x.shape),
-        output_size=list(y.shape),
-        kernel_size=list(m.weight.shape),
-        groups=m.groups,
-        bias=m.bias,
-        transpose=False,
-    )
-    # N x Cout x H x W x  (Cin x Kw x Kh + bias)
-    # m.total_ops += calculate_conv(
-    #     bias_ops,
-    #     torch.zeros(m.weight.size()[2:]).numel(),
-    #     y.nelement(),
-    #     m.in_channels,
-    #     m.groups,
-    # )
-
-
-def count_convtNd(m: _ConvNd, x, y: torch.Tensor):
-    """Calculate and add the number of convolutional operations (FLOPs) for a ConvNd layer to the model's total ops."""
-    x = x[0]
-
-    m.total_ops += calculate_conv2d_flops(
-        input_size=list(x.shape),
-        output_size=list(y.shape),
-        kernel_size=list(m.weight.shape),
-        groups=m.groups,
-        bias=m.bias,
-        transpose=True,
-    )
+    """Count one kernel per output element, or per input element for transposed convolution."""
+    # The weight's second dimension already accounts for groups in both layouts.
+    m.total_ops += (x[0] if m.transposed else y).numel() * prod(m.weight.shape[1:])
 
 
 def count_normalization(m: nn.modules.batchnorm._BatchNorm, x, y):
@@ -127,7 +96,7 @@ def count_avgpool(m, x, y):
     for size, output, k, s, p in zip(x[0].shape[-dims:], y.shape[-dims:], kernel, stride, padding):
         lower, upper = (-p, size + p) if m.count_include_pad else (0, size)
         windows *= sum(max(min(i * s - p + k, upper) - max(i * s - p, lower), 0) for i in range(output))
-    m.total_ops += l_prod(x[0].shape[:-dims]) * windows + y.numel()  # one add per input, one divide per output
+    m.total_ops += prod(x[0].shape[:-dims]) * windows + y.numel()  # one add per input, one divide per output
 
 
 def count_adap_avgpool(m, x, y):
@@ -140,7 +109,7 @@ def count_adap_avgpool(m, x, y):
     # it contributes its own length and the batch and channel counts fall out of the same product. That is what
     # the pooled-axes slice had to multiply back by hand, and it needs no batch axis to be there to slice off.
     m.total_ops += (
-        l_prod(
+        prod(
             o if i == o else sum(-(-(j + 1) * i // o) - j * i // o for j in range(o))
             for i, o in zip(x[0].shape, y.shape)
         )

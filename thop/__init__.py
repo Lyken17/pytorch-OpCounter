@@ -1,6 +1,6 @@
 # Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
 
-__version__ = "2.2.5"
+__version__ = "2.2.6"
 
 import torch
 

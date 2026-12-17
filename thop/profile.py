@@ -18,7 +18,6 @@ from thop.vision.basic_hooks import (
     count_avgpool,
     count_bilinear,
     count_convNd,
-    count_convtNd,
     count_embedding,
     count_linear,
     count_multihead_attention,
@@ -50,9 +49,9 @@ register_hooks = {
     nn.Conv1d: count_convNd,
     nn.Conv2d: count_convNd,
     nn.Conv3d: count_convNd,
-    nn.ConvTranspose1d: count_convtNd,
-    nn.ConvTranspose2d: count_convtNd,
-    nn.ConvTranspose3d: count_convtNd,
+    nn.ConvTranspose1d: count_convNd,
+    nn.ConvTranspose2d: count_convNd,
+    nn.ConvTranspose3d: count_convNd,
     # the batch- and instance-norm families through the base they share, which count_normalization is
     # already annotated for. A lazy norm needs the base: LazyBatchNorm2d derives from _BatchNorm, not
     # from BatchNorm2d, so its concrete counterpart is a sibling and never appears in its MRO.
@@ -235,22 +234,21 @@ def _resolve_rule(m_type, custom_ops, types_collection, verbose, report_missing)
     return None
 
 
-def _register_counter(m, fn, keep_result):
-    """Register a counting hook that receives positional and keyword arguments."""
+def _register_counter(m, fn, functional=None):
+    """Apply a module rule before resuming the count of functional products outside it."""
+
+    def counter(m, args, *output):
+        """Only profile_origin passes a hook's return value back to torch."""
+        if _HOOK_TAKES_KWARGS and output[0]:
+            args = _positional(m, args, output[0])
+        result = fn(m, args, output[-1])
+        if functional is None:
+            return result
+        if _COUNTS_FUNCTIONS:
+            functional["depth"] -= 1
+
     if _HOOK_TAKES_KWARGS:
-
-        def counter(m, args, kwargs, y, fn=fn):
-            """Apply the counting rule to the arguments the module was called with."""
-            result = fn(m, _positional(m, args, kwargs) if kwargs else args, y)
-            return result if keep_result else None
-
         return m.register_forward_hook(counter, with_kwargs=True)
-
-    def counter(m, args, y, fn=fn):
-        """Apply the counting rule; this torch delivers no keyword arguments for it to be given."""
-        result = fn(m, args, y)
-        return result if keep_result else None
-
     return m.register_forward_hook(counter)
 
 
@@ -309,6 +307,8 @@ def _displace_total_ops(m):
 
 def _restore_modes(prev_training):
     """Restore recorded modes without changing modules attached during forward."""
+    if all(m.training == mode for m, mode in prev_training.items()):
+        return
     order = _parents_first(prev_training)
     modes = {m: prev_training.get(m, m.training) for m in order}  # read before the first train() call moves any
     for m, was_training in modes.items():
@@ -346,7 +346,7 @@ def profile_origin(model, inputs, custom_ops=None, verbose=True, report_missing=
             m._non_persistent_buffers_set.add("total_ops")
         handler_collection[m] = None
         if fn is not None and fn is not zero_ops:
-            handler_collection[m] = _register_counter(m, fn, keep_result=True)  # as profile_origin always has
+            handler_collection[m] = _register_counter(m, fn)
         types_collection.add(m_type)
 
     prev_training = {m: m.training for m in model.modules()}
@@ -404,6 +404,10 @@ def profile(
         # overwrite `verbose` option when enable report_missing
         verbose = True
 
+    def enter_rule(*_):
+        """Suspend functional counting until the module rule runs."""
+        functional["depth"] += 1
+
     def add_hooks(m: nn.Module):
         """Registers a hook on a neural network module to track its total operations."""
         if m in handler_collection:  # model.apply() revisits modules shared by several parents, e.g. a common act
@@ -415,21 +419,11 @@ def profile(
         displaced = _displace_total_ops(m)
         if displaced:
             displaced_collection[m] = displaced
-        # a plain int attribute, not a float64 buffer: buffer reads go through nn.Module.__getattr__ and every
-        # hook would allocate a tensor per call, which dominates profiling cost on module-heavy models.
-        # Written straight into __dict__ (mirroring the teardown below) to skip nn.Module.__setattr__.
-        m.__dict__["total_ops"] = 0
-
         handler_collection[m] = None
         if fn is not None and fn is not zero_ops:
-            handler_collection[m] = _register_counter(m, fn, keep_result=False)  # never the module output
+            handler_collection[m] = _register_counter(m, fn, functional)
             if _COUNTS_FUNCTIONS:  # a module's rule accounts for its own products, as a custom attention rule does
-                function_handles.append(
-                    m.register_forward_pre_hook(lambda *_: functional.update(depth=functional["depth"] + 1))
-                )
-                function_handles.append(
-                    m.register_forward_hook(lambda *_: functional.update(depth=functional["depth"] - 1))
-                )
+                function_handles.append(m.register_forward_pre_hook(enter_rule))
         types_collection.add(m_type)
 
     counted = set()
@@ -460,7 +454,7 @@ def profile(
 
         def run(input_values):
             """Profile one set of inputs while reusing the registered hooks."""
-            counted.clear()
+            # Start each forward with plain integers, bypassing nn.Module.__setattr__.
             for m in handler_collection:
                 m.__dict__["total_ops"] = 0
             functional.update(ops=0, depth=0)
@@ -497,10 +491,10 @@ def profile(
             # or running functional products, fits a quadratic through three proxies and checks it against a fourth,
             # measuring directly on a mismatch.
             quadratic = any(
-                isinstance(m, nn.MultiheadAttention) or any(t in custom_ops for t in type(m).__mro__)
-                for m in model.modules()
+                isinstance(m, nn.MultiheadAttention) or (custom_ops and any(t in custom_ops for t in type(m).__mro__))
+                for m in handler_collection
             )
-            required_samples = 4 if quadratic else 2 if any(isinstance(m, fixed_ops) for m in model.modules()) else 1
+            required_samples = 4 if quadratic else 2 if any(isinstance(m, fixed_ops) for m in handler_collection) else 1
             cells = (target_height // stride[0]) * (target_width // stride[1])  # a proxy is k stride cells wide
             ops = []
             # proxies pay off only while the planned ones, from min_cells cells wide, cover at most a quarter of the target

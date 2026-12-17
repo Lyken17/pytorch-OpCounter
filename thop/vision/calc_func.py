@@ -3,14 +3,6 @@
 from torch.nn.parameter import UninitializedParameter
 
 
-def l_prod(in_list):
-    """Compute the product of all elements in the input list."""
-    res = 1
-    for _ in in_list:
-        res *= _
-    return res
-
-
 def calculate_parameters(param_list):
     """Sum the element counts of an iterable of parameters, skipping any a lazy module has not created yet."""
     # a lazy module's parameters hold no elements until its first forward pass, and asking one for its
@@ -22,16 +14,6 @@ def calculate_parameters(param_list):
 def calculate_zero_ops():
     """Return the zero operation count."""
     return 0
-
-
-def calculate_conv2d_flops(
-    input_size: list, output_size: list, kernel_size: list, groups: int, bias: bool = False, transpose: bool = False
-):
-    """Calculate FLOPs for a ConvNd layer using input/output sizes, kernel size, groups, and the bias flag."""
-    # A transpose scatters rather than gathers, so it walks the input and takes its channel from the output.
-    volume, channels = (input_size, output_size) if transpose else (output_size, input_size)
-    # The channel axis is counted from the trailing end, so unbatched input lands on it too.
-    return l_prod(volume) * (channels[-(len(kernel_size) - 1)] // groups) * l_prod(kernel_size[2:])
 
 
 def calculate_norm(input_size):

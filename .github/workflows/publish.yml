@@ -40,12 +40,12 @@ jobs:
           from actions.utils import check_pypi_version
           local_version, online_version, publish = check_pypi_version()
           publish = publish or os.environ.get("PYPI_DISPATCH") == "true"  # manual recovery re-run
-          os.system(f'echo "increment={publish}" >> $GITHUB_OUTPUT')
-          os.system(f'echo "current_tag=v{local_version}" >> $GITHUB_OUTPUT')
-          if online_version != local_version:  # empty on recovery re-runs so summarize falls back to the true previous tag
-              os.system(f'echo "previous_tag=v{online_version}" >> $GITHUB_OUTPUT')
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as f:
+              f.write(f"increment={publish}\ncurrent_tag=v{local_version}\n")
+              if online_version and online_version != local_version:  # empty on recovery re-runs to fall back cleanly
+                  f.write(f"previous_tag=v{online_version}\n")
           if publish:
-              print('Ready to publish new version to PyPI ✅.')
+              print("Ready to publish new version to PyPI ✅.")
       - name: Tag and Release
         if: steps.check_pypi.outputs.increment == 'True'
         env:
@@ -129,9 +129,10 @@ jobs:
           path: ${{ env.VIRTUAL_ENV }}
         env:
           SYFT_SOURCE_NAME: ${{ github.repository }} # name the SBOM after the repo, not the venv path
-      - run: gh release upload ${{ needs.check.outputs.current_tag }} sbom.spdx.json --clobber
+      - run: gh release upload "$TAG" sbom.spdx.json --clobber
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.check.outputs.current_tag }}
 
   notify:
     needs: [check, publish, sbom]
@@ -139,7 +140,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      statuses: read
     steps:
       - name: Get release title
         id: release

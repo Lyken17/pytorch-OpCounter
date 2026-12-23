@@ -1,7 +1,5 @@
 # AGENTS.md
 
-This file provides guidance to AI coding agents (Claude Code, etc.) when working with code in this repository. CLAUDE.md is a symlink to this file.
-
 THOP (`ultralytics-thop` on PyPI, imported as `thop`, AGPL-3.0) is a PyTorch model profiler that computes MACs and parameter counts to measure deep learning model complexity. It supports Python>=3.8 and torch>=1.8 (the CI floor; `torch` itself is unpinned).
 
 ## Core Principles (CRITICAL)

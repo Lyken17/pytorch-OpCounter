@@ -2,7 +2,11 @@
 
 import contextlib
 import inspect
+from functools import lru_cache
+from math import prod
 from types import SimpleNamespace
+
+from torch.nn.parameter import UninitializedParameter
 
 from thop.rnn_hooks import (
     count_gru,
@@ -37,6 +41,8 @@ default_dtype = torch.float64
 
 # torch>=2.0
 _HOOK_TAKES_KWARGS = "with_kwargs" in inspect.signature(nn.Module.register_forward_hook).parameters
+# UninitializedBuffer was added in torch 1.9
+_UNINIT = tuple(t for t in (UninitializedParameter, getattr(torch.nn.parameter, "UninitializedBuffer", None)) if t)
 
 register_hooks = {
     # the padding and dropout families through the private base each shares, as the norm families below
@@ -128,16 +134,35 @@ if hasattr(nn, "RMSNorm"):  # torch>=2.4, and its elementwise_affine flag is one
 if hasattr(nn.modules.padding, "_CircularPadNd"):  # torch>=2.1, which is where the CircularPad classes start
     register_hooks[nn.modules.padding._CircularPadNd] = zero_ops
 
+# Built-in leaf types whose forward never invokes any op in functional_hooks, so they need no depth pre-hook.
+_NO_FUNC_TYPES = frozenset(register_hooks) - {nn.Linear, nn.MultiheadAttention} | {
+    nn.BatchNorm1d,
+    nn.BatchNorm2d,
+    nn.BatchNorm3d,
+    nn.SyncBatchNorm,
+    nn.InstanceNorm1d,
+    nn.InstanceNorm2d,
+    nn.InstanceNorm3d,
+}
+_BUILTIN_HOOKS = frozenset(register_hooks.values())
+_SIMPLE_HOOKS = {}
+
 
 def _count_matmul(args, kwargs, y):
     """Count one multiply-add per output element per element of the contracted axis of a (batched) matrix product."""
     return y.numel() * (args[0] if args else kwargs["input"]).shape[-1]
 
 
+def _count_addmm(args, kwargs, y):
+    """Count the multiply-adds of addmm or baddbmm using the first multiplied matrix."""
+    mat1 = args[1] if len(args) > 1 else kwargs.get("mat1", kwargs.get("batch1"))
+    return y.numel() * mat1.shape[-1]
+
+
 def _count_sdpa(args, kwargs, y):
     """Count the query-key and attention-value products of scaled dot-product attention."""
     q, k, v = (*args, *(kwargs[n] for n in ("query", "key", "value")[len(args) :]))[:3]
-    return y.numel() // v.shape[-1] * k.shape[-2] * (q.shape[-1] + v.shape[-1])
+    return prod(y.shape[:-1]) * k.shape[-2] * (q.shape[-1] + v.shape[-1])
 
 
 def _count_multi_head_attention(args, kwargs, y):
@@ -179,6 +204,16 @@ functional_hooks = {
     torch.Tensor.__matmul__: _count_matmul,
     torch.bmm: _count_matmul,
     torch.Tensor.bmm: _count_matmul,
+    torch.mm: _count_matmul,
+    torch.Tensor.mm: _count_matmul,
+    torch.mv: _count_matmul,
+    torch.Tensor.mv: _count_matmul,
+    torch.dot: _count_matmul,
+    torch.Tensor.dot: _count_matmul,
+    torch.addmm: _count_addmm,
+    torch.Tensor.addmm: _count_addmm,
+    torch.baddbmm: _count_addmm,
+    torch.Tensor.baddbmm: _count_addmm,
     torch.einsum: _count_einsum,
     nn.functional.linear: _count_matmul,
     # the projections and attention run inside the call, which the counting mode does not re-enter
@@ -188,79 +223,103 @@ if hasattr(nn.functional, "scaled_dot_product_attention"):  # torch>=2.0
     functional_hooks[nn.functional.scaled_dot_product_attention] = _count_sdpa
 
 # torch>=1.13: 1.12 ships a TorchFunctionMode that cannot be entered as a context manager
-_COUNTS_FUNCTIONS = hasattr(torch.overrides, "TorchFunctionMode") and torch.__version__ >= "1.13"
+_COUNTS_FUNCTIONS = hasattr(getattr(torch.overrides, "TorchFunctionMode", None), "__enter__")
 
 if _COUNTS_FUNCTIONS:
 
     class _FunctionCounter(torch.overrides.TorchFunctionMode):
         """Count functional products run outside every module that has a non-zero counting rule of its own."""
 
-        def __init__(self, state):
-            """Accumulate into state["ops"] while state["depth"], the count of such modules running, is zero."""
-            super().__init__()
-            self.state = state
+        __slots__ = ("depth", "ops")
 
-        def __torch_function__(self, func, types, args=(), kwargs=None):
+        def __init__(self):
+            """Accumulate into ops while depth, the count of active ruled modules, is zero."""
+            super().__init__()
+            self.ops = 0
+            self.depth = 0
+
+        def __torch_function__(self, func, types, args=(), kwargs=None, _get=functional_hooks.get):
             """Run func and count it when it is a product that no active module rule already accounts for."""
-            kwargs = kwargs or {}
-            y = func(*args, **kwargs)
-            rule = functional_hooks.get(func)
-            if rule is not None and not self.state["depth"]:
-                self.state["ops"] += rule(args, kwargs, y)
+            y = func(*args) if kwargs is None else func(*args, **kwargs)
+            rule = _get(func)
+            if rule is not None and not self.depth:
+                self.ops += rule(args, kwargs or {}, y)
             return y
 
 
-def _resolve_rule(m_type, custom_ops, types_collection, verbose, report_missing):
+def _resolve_rule(m_type, custom_ops, verbose, report_missing):
     """Return the counting rule for a module type, or None when no ancestor of it carries one.
 
     The whole MRO is walked, most derived first, so a subclass of a supported type is counted by that type's rule
     instead of being skipped, and a lazy module resolves through the class it derives from. custom_ops is consulted
     ahead of the built-ins at every level, so a caller's own rule still wins.
     """
-    first_seen = m_type not in types_collection
     for t in m_type.__mro__:
         if t in custom_ops:  # if defined in both op maps, custom_ops overwrites
             fn = custom_ops[t]
-            if first_seen and verbose:
+            if verbose:
                 print(f"[INFO] Customize rule {getattr(fn, '__qualname__', fn)}() {m_type}.")
             return fn
         if t in register_hooks:
             fn = register_hooks[t]
-            if first_seen and verbose:
+            if verbose:
                 print(f"[INFO] Register {getattr(fn, '__qualname__', fn)}() for {m_type}.")
             return fn
-    if first_seen and report_missing:
+    if report_missing:
         prRed(f"[WARN] Cannot find rule for {m_type}. Treat it as zero Macs.")
     return None
 
 
-def _register_counter(m, fn, functional=None):
+def _register_counter(m, fn, functional=None, return_result=False):
     """Apply a module rule before resuming the count of functional products outside it."""
+    cacheable = functional is None and not return_result and fn in _BUILTIN_HOOKS
+    counter = _SIMPLE_HOOKS.get(fn) if cacheable else None
+    if counter is None:
 
-    def counter(m, args, *output):
-        """Only profile_origin passes a hook's return value back to torch."""
-        if _HOOK_TAKES_KWARGS and output[0]:
-            args = _positional(m, args, output[0])
-        result = fn(m, args, output[-1])
-        if functional is None:
-            return result
-        if _COUNTS_FUNCTIONS:
-            functional["depth"] -= 1
+        def counter(m, args, *output):
+            """Only profile_origin passes a hook's return value back to torch."""
+            if _HOOK_TAKES_KWARGS and output[0]:
+                args = _positional(m, args, output[0])
+            result = fn(m, args, output[-1])
+            if return_result:
+                return result
+            if functional is not None:
+                functional.depth -= 1
+
+        if cacheable:
+            _SIMPLE_HOOKS[fn] = counter
 
     if _HOOK_TAKES_KWARGS:
         return m.register_forward_hook(counter, with_kwargs=True)
     return m.register_forward_hook(counter)
 
 
+@lru_cache(maxsize=256)
+def _signature(func):
+    """Cache parsed forward signatures by function object."""
+    return inspect.signature(func)
+
+
 def _positional(m, args, kwargs):
     """Return supplied arguments in the order m.forward declares them."""
+    fwd = m.forward
+    func = getattr(fwd, "__func__", None)
     try:
-        bound = inspect.signature(m.forward).bind(*args, **kwargs)
+        bound = (
+            _signature(func).bind(fwd.__self__, *args, **kwargs)
+            if func is not None
+            else inspect.signature(fwd).bind(*args, **kwargs)
+        )
+        bound.apply_defaults()
     except (TypeError, ValueError):
         return ()
+    items = iter(bound.arguments.items())
+    if func is not None:
+        next(items)  # drop bound self
     values = []
-    for name, value in bound.arguments.items():
-        kind = bound.signature.parameters[name].kind
+    params = bound.signature.parameters
+    for name, value in items:
+        kind = params[name].kind
         if kind == inspect.Parameter.VAR_POSITIONAL:
             values.extend(value)
         elif kind != inspect.Parameter.VAR_KEYWORD:
@@ -286,10 +345,10 @@ def _parents_first(roots):
     return order
 
 
-def _displace_total_ops(m):
+def _displace_total_ops(m, check_descriptor=True):
     """Temporarily remove a caller-owned `total_ops` buffer or attribute; reject a name thop cannot borrow."""
     kind = None
-    if any(hasattr(vars(c).get("total_ops"), "__set__") for c in type(m).__mro__):
+    if check_descriptor and hasattr(getattr(type(m), "total_ops", None), "__set__"):
         kind = "data descriptor"  # no per-instance value to displace, and the hook's writes never reach the total
     elif "total_ops" in m._parameters:
         kind = "parameter"  # displacing it would come back as a smaller parameter count
@@ -322,7 +381,7 @@ def profile_origin(model, inputs, custom_ops=None, verbose=True, report_missing=
     """Profile a model with the legacy per-leaf-module traversal, returning total operations and parameters."""
     handler_collection = {}
     displaced_collection = {}
-    types_collection = set()
+    resolved = {}
     if custom_ops is None:
         custom_ops = {}
     if report_missing:
@@ -330,11 +389,11 @@ def profile_origin(model, inputs, custom_ops=None, verbose=True, report_missing=
 
     def add_hooks(m):
         m_type = type(m)
-        has_own_rule = any(t in custom_ops or t in register_hooks for t in m_type.__mro__)
-        if (list(m.children()) and not has_own_rule) or m in handler_collection:
+        if m_type not in resolved:
+            resolved[m_type] = _resolve_rule(m_type, custom_ops, verbose, report_missing)
+        fn = resolved[m_type]
+        if (any(m.children()) and fn is None) or m in handler_collection:
             return
-
-        fn = _resolve_rule(m_type, custom_ops, types_collection, verbose, report_missing)
 
         displaced = _displace_total_ops(m)
         if displaced:
@@ -346,13 +405,13 @@ def profile_origin(model, inputs, custom_ops=None, verbose=True, report_missing=
             m._non_persistent_buffers_set.add("total_ops")
         handler_collection[m] = None
         if fn is not None and fn is not zero_ops:
-            handler_collection[m] = _register_counter(m, fn)
-        types_collection.add(m_type)
+            handler_collection[m] = _register_counter(m, fn, return_result=True)
 
     prev_training = {m: m.training for m in model.modules()}
 
     try:
-        model.eval()
+        if any(prev_training.values()):
+            model.eval()
         model.apply(add_hooks)
 
         with torch.no_grad():
@@ -395,9 +454,9 @@ def profile(
     """
     handler_collection = {}
     function_handles = []
-    functional = {"ops": 0, "depth": 0}  # _FunctionCounter state
+    fc = _FunctionCounter() if _COUNTS_FUNCTIONS else None
     displaced_collection = {}
-    types_collection = set()
+    resolved = {}
     if custom_ops is None:
         custom_ops = {}
     if report_missing:
@@ -406,73 +465,97 @@ def profile(
 
     def enter_rule(*_):
         """Suspend functional counting until the module rule runs."""
-        functional["depth"] += 1
-
-    def add_hooks(m: nn.Module):
-        """Registers a hook on a neural network module to track its total operations."""
-        if m in handler_collection:  # model.apply() revisits modules shared by several parents, e.g. a common act
-            return
-
-        m_type = type(m)
-        fn = _resolve_rule(m_type, custom_ops, types_collection, verbose, report_missing)
-
-        displaced = _displace_total_ops(m)
-        if displaced:
-            displaced_collection[m] = displaced
-        handler_collection[m] = None
-        if fn is not None and fn is not zero_ops:
-            handler_collection[m] = _register_counter(m, fn, functional)
-            if _COUNTS_FUNCTIONS:  # a module's rule accounts for its own products, as a custom attention rule does
-                function_handles.append(m.register_forward_pre_hook(enter_rule))
-        types_collection.add(m_type)
+        fc.depth += 1
 
     counted = set()
 
-    def dfs_count(module: nn.Module, prefix="\t") -> (float, dict):
-        """Build layer details from the module tree left after forward."""
+    def dfs_count(module: nn.Module):
+        """Build per-layer (ops, params, children) details bottom-up after forward."""
         total_ops = float(module.__dict__.get("total_ops", 0)) if module in handler_collection else 0.0
+        seen_params = {
+            id(p): p.nelement()
+            for p in module._parameters.values()
+            if p is not None and not isinstance(p, UninitializedParameter)
+        }
         ret_dict = {}
         for n, m in module.named_children():
             # every child is walked, whether or not it carries a rule of its own: a rule accounts for its
             # module's own arithmetic, not for its subtree's, so the two are added rather than one replacing
             # the other. This is what the root of the traversal has always done with its own total_ops above
-            m_ops, next_dict = dfs_count(m, prefix=prefix + "\t")
-            if ret_layer_info:  # the per-layer tree is the caller's opt-in, so it is not built when discarded
-                ret_dict[n] = (m_ops, float(calculate_parameters(m.parameters())), next_dict)
+            m_ops, m_params, next_dict = dfs_count(m)
+            ret_dict[n] = (m_ops, float(sum(m_params.values())), next_dict)
+            seen_params.update(m_params)
             if m in counted:  # a module reached through several parents already accumulated all of its calls
                 continue
             counted.add(m)
             total_ops += m_ops
-        # print(prefix, module._get_name(), total_ops)
-        return total_ops, ret_dict
+        return total_ops, seen_params, ret_dict
 
     prev_training = {m: m.training for m in model.modules()}  # per module: model.eval() below recurses
 
     try:
-        model.eval()
-        model.apply(add_hooks)
+        if any(prev_training.values()):
+            model.eval()
+            modules = list(model.modules())
+        else:
+            modules = prev_training
+
+        for m in modules:
+            m_type = type(m)
+            entry = resolved.get(m_type)
+            if entry is None:
+                fn = _resolve_rule(m_type, custom_ops, verbose, report_missing)
+                is_desc = (
+                    fn is not None and fn is not zero_ops and hasattr(getattr(m_type, "total_ops", None), "__set__")
+                )
+                entry = resolved[m_type] = (fn, is_desc)
+            fn, is_desc = entry
+            if fn is None or fn is zero_ops or (fn is count_upsample and m.mode in ("nearest", "nearest-exact")):
+                continue
+            if is_desc:
+                raise TypeError(f"{m!s} owns total_ops as a data descriptor; thop needs that name to profile it.")
+            displaced = _displace_total_ops(m, check_descriptor=False)
+            if displaced:
+                displaced_collection[m] = displaced
+            needs_depth = fc is not None and not (
+                m_type in _NO_FUNC_TYPES
+                and fn in _BUILTIN_HOOKS
+                and "forward" not in m.__dict__
+                and not hasattr(m, "parametrizations")
+            )
+            handler_collection[m] = _register_counter(m, fn, functional=fc if needs_depth else None)
+            if needs_depth:  # a module's rule accounts for its own products, as a custom attention rule does
+                function_handles.append(m.register_forward_pre_hook(enter_rule))
 
         def run(input_values):
             """Profile one set of inputs while reusing the registered hooks."""
             # Start each forward with plain integers, bypassing nn.Module.__setattr__.
             for m in handler_collection:
                 m.__dict__["total_ops"] = 0
-            functional.update(ops=0, depth=0)
-            with torch.no_grad(), _FunctionCounter(functional) if _COUNTS_FUNCTIONS else contextlib.nullcontext():
+            if fc is not None:
+                fc.ops = 0
+                fc.depth = 0
+            with torch.no_grad(), fc if fc is not None else contextlib.nullcontext():
                 model(*input_values)
             # Count the executed hook record and functional products; build the surviving tree only when requested.
-            total = sum(float(m.__dict__.get("total_ops", 0)) for m in handler_collection) + functional["ops"]
-            return total, dfs_count(model)[1] if ret_layer_info else {}
+            total = sum(float(m.__dict__.get("total_ops", 0)) for m in handler_collection) + (fc.ops if fc else 0)
+            return total, dfs_count(model)[2] if ret_layer_info else {}
 
         if stride is None or ret_layer_info:
             total_ops, ret_dict = run(inputs)
         else:
             if len(inputs) != 1 or not isinstance(inputs[0], torch.Tensor) or inputs[0].ndim != 4:
                 raise ValueError("stride requires inputs to contain one BCHW image tensor")
-            stride = (stride, stride) if isinstance(stride, int) else tuple(stride)
-            if len(stride) != 2 or min(stride) < 1:
+            stride = (
+                (stride, stride)
+                if isinstance(stride, int) and not isinstance(stride, bool)
+                else tuple(stride)
+                if hasattr(stride, "__iter__")
+                else ()
+            )
+            if len(stride) != 2 or any(isinstance(s, bool) or not isinstance(s, int) or s < 1 for s in stride):
                 raise ValueError("stride must be a positive integer or a pair of positive integers")
-            if not isinstance(min_cells, int) or min_cells < 1:
+            if isinstance(min_cells, bool) or not isinstance(min_cells, int) or min_cells < 1:
                 raise ValueError("min_cells must be a positive integer")
 
             image = inputs[0]
@@ -487,32 +570,47 @@ def profile(
                 nn.GRUCell,
                 nn.LSTMCell,
             )
+            has_uninit = any(
+                isinstance(t, _UNINIT) for m in modules for t in (*m._parameters.values(), *m._buffers.values())
+            )
             # Attention is quadratic in image area and a caller's own rule may be anything, so a model carrying either,
             # or running functional products, fits a quadratic through three proxies and checks it against a fourth,
             # measuring directly on a mismatch.
             quadratic = any(
                 isinstance(m, nn.MultiheadAttention) or (custom_ops and any(t in custom_ops for t in type(m).__mro__))
-                for m in handler_collection
+                for m in modules
             )
-            required_samples = 4 if quadratic else 2 if any(isinstance(m, fixed_ops) for m in handler_collection) else 1
+            has_fixed = any(
+                isinstance(m, fixed_ops) or (isinstance(m, nn.Upsample) and m.size is not None) for m in modules
+            )
+            required_samples = 4 if quadratic else 2 if has_fixed else 1
             cells = (target_height // stride[0]) * (target_width // stride[1])  # a proxy is k stride cells wide
             ops = []
             # proxies pay off only while the planned ones, from min_cells cells wide, cover at most a quarter of the target
             planned = required_samples * min_cells + required_samples * (required_samples - 1) // 2
-            if target_height % stride[0] == target_width % stride[1] == 0 and 4 * planned <= cells:
+            if not has_uninit and target_height % stride[0] == target_width % stride[1] == 0 and 4 * planned <= cells:
+                seen_functional = False
                 try:
-                    while len(ops) < (4 if functional["ops"] else required_samples):
+                    while len(ops) < (4 if seen_functional else required_samples):
                         width = stride[1] * (min_cells + len(ops))
-                        ops.append(run((image.new_empty((*image.shape[:-2], stride[0], width)),))[0])
+                        ops.append(run((image.new_zeros((*image.shape[:-2], stride[0], width)),))[0])
+                        if fc is not None and fc.ops and not seen_functional:
+                            seen_functional = True
+                            if required_samples < 4 and 4 * (4 * min_cells + 6) > cells:
+                                ops.clear()
+                                break
                 except Exception:
                     ops.clear()
 
             if ops and (len(ops) < 4 or ops[3] - 3 * ops[2] + 3 * ops[1] - ops[0] == 0):
                 # Newton forward differences from k=min_cells; a single spatial-only sample is proportional to k
-                t = cells - min_cells
-                d1 = ops[1] - ops[0] if len(ops) > 1 else ops[0] / min_cells
-                d2 = ops[2] - 2 * ops[1] + ops[0] if len(ops) > 2 else 0.0
-                total_ops = ops[0] + t * d1 + t * (t - 1) // 2 * d2
+                if len(ops) == 1:
+                    total_ops = ops[0] * cells / min_cells
+                else:
+                    t = cells - min_cells
+                    d1 = ops[1] - ops[0]
+                    d2 = ops[2] - 2 * ops[1] + ops[0] if len(ops) > 2 else 0.0
+                    total_ops = ops[0] + t * d1 + t * (t - 1) // 2 * d2
                 ret_dict = {}
             else:
                 total_ops, ret_dict = run(inputs)
@@ -521,7 +619,7 @@ def profile(
         total_params = float(calculate_parameters(model.parameters()))
     finally:  # no failure, at any stage, may leave behind hooks or temporary attributes
         torch.clear_autocast_cache()  # torch<2.11 caches no_grad casts that detach the caller's next autocast forward
-        for handler in [*filter(None, handler_collection.values()), *function_handles]:
+        for handler in (*handler_collection.values(), *function_handles):
             handler.remove()
         for m in handler_collection:
             m.__dict__.pop("total_ops", None)

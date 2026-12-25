@@ -51,7 +51,7 @@ print(f"MACs: {macs}, Parameters: {params}")
 ```
 
 对于图像模型，可传入目标尺寸的输入以及模型步幅，从而基于更小的、与步幅对齐的剖析结果估算 MACs。对于仅受空间尺寸影响的模型，`profile()`
-会保留单次剖析的快速路径；当可能存在与尺寸无关的运算时，它会拟合两个采样点；若较小的输入不适用，则回退到目标输入：
+会保留单次剖析的快速路径；当可能存在与尺寸无关的运算时，它会拟合两个采样点；当注意力、函数式乘积或 `custom_ops` 可能使计算量随图像面积呈二次增长时，它会拟合三个采样点并用第四个点校验；若较小的输入不适用或不少于目标尺寸的四分之一，则回退到目标输入。当计算量仅在超过一定输入宽度后才进入稳定形态时（例如从锚点中选取固定数量查询的解码器），可增大 `min_cells`：
 
 ```python
 inputs = (torch.randn(1, 3, 640, 640),)
@@ -59,6 +59,8 @@ macs, params = profile(model, inputs=inputs, stride=32)
 ```
 
 未传入 `stride` 的调用将保持与上面基础示例完全一致的剖析行为。
+
+在 torch>=1.13 上，`profile()` 还会统计前向传播中以函数式调用的乘积运算（`@`、`torch.matmul`、`torch.bmm`、`torch.mm`、`torch.addmm`、`torch.baddbmm`、`torch.mv`、`torch.dot`、双操作数 `torch.einsum`、`linear`、`multi_head_attention_forward` 和 `scaled_dot_product_attention`），这些运算不会被模块钩子捕获，除非它们发生在已有自身计数规则的模块内部。
 
 ### 为第三方模块定义自定义规则
 

@@ -1,25 +1,33 @@
 # Ultralytics 🚀 AGPL-3.0 License - https://ultralytics.com/license
 
 import logging
-from math import prod
+from math import gcd, prod
 
 import torch
 from torch import nn
 from torch.nn.modules.conv import _ConvNd
 
 from thop.vision.calc_func import (
+    add_ops,
     calculate_linear,
     calculate_norm,
     calculate_softmax,
     calculate_zero_ops,
 )
 
-multiply_adds = 1
+_UPSAMPLE_OPS = {
+    "nearest": 0,
+    "nearest-exact": 0,
+    "linear": 5,
+    "bilinear": 11,
+    "bicubic": 259,
+    "trilinear": 31,
+}
 
 
 def zero_ops(m, x, y):
     """Incrementally add zero operations to the model's total operations count."""
-    m.total_ops += calculate_zero_ops()
+    add_ops(m, calculate_zero_ops())
 
 
 def count_embedding(m, x, y):
@@ -30,38 +38,23 @@ def count_embedding(m, x, y):
 
 def count_convNd(m: _ConvNd, x, y: torch.Tensor):
     """Count one kernel per output element, or per input element for transposed convolution."""
-    # The weight's second dimension already accounts for groups in both layouts.
-    m.total_ops += (x[0] if m.transposed else y).numel() * prod(m.weight.shape[1:])
+    c = m.out_channels if m.transposed else m.in_channels
+    add_ops(m, (x[0] if m.transposed else y).numel() * (c // m.groups) * prod(m.kernel_size))
 
 
-def count_normalization(m: nn.modules.batchnorm._BatchNorm, x, y):
-    """Calculate and add the FLOPs for a batch normalization layer, including elementwise and affine operations."""
+def count_normalization(m: nn.modules.batchnorm._NormBase, x, y):
+    """Calculate and add the FLOPs for a normalization layer, including elementwise and affine operations."""
     # https://github.com/Lyken17/pytorch-OpCounter/issues/124
     # y = (x - mean) / sqrt(eps + var) * weight + bias
-    x = x[0]
-    # bn is by default fused in inference
-    flops = calculate_norm(x.numel())
+    flops = calculate_norm(x[0].numel())
     if getattr(m, "affine", False) or getattr(m, "elementwise_affine", False):
         flops *= 2
-    m.total_ops += flops
-
-
-# def count_layer_norm(m, x, y):
-#     x = x[0]
-#     m.total_ops += calculate_norm(x.numel())
-
-
-# def count_instance_norm(m, x, y):
-#     x = x[0]
-#     m.total_ops += calculate_norm(x.numel())
+    add_ops(m, flops)
 
 
 def count_prelu(m, x, y):
     """Calculate and update the total operation counts for a PReLU layer using input element number."""
-    x = x[0]
-
-    if not m.training:
-        m.total_ops += x.numel()
+    add_ops(m, x[0].numel())
 
 
 def count_softmax(m, x, y):
@@ -74,80 +67,62 @@ def count_softmax(m, x, y):
         dim = 0 if x.dim() in {0, 1, 3} else 1
     # a scalar normalizes over itself, which no shape entry can say: torch returns 1.0 for it, so the cost is
     # the one exponential and the one division that produce that, and indexing the empty shape only raises
-    nfeatures = x.size()[dim] if x.dim() else 1
+    nfeatures = x.shape[dim] if x.dim() else 1
     batch_size = x.numel() // nfeatures if nfeatures else 0
 
-    m.total_ops += calculate_softmax(batch_size, nfeatures)
+    ops = calculate_softmax(batch_size, nfeatures)
     if isinstance(m, nn.Softmin):
-        m.total_ops += x.numel()
+        ops += x.numel()
     elif isinstance(m, nn.LogSoftmax):
-        m.total_ops += batch_size
+        ops += batch_size
+    add_ops(m, ops)
 
 
 def count_avgpool(m, x, y):
     """Calculate and update the total operation count for an AvgPool layer."""
     kernel = m.kernel_size
-    if isinstance(kernel, int):  # only AvgPool2d and AvgPool3d keep it as passed, AvgPool1d normalizes to a tuple
-        kernel = (kernel,) * (3 if isinstance(m, nn.AvgPool3d) else 2)
+    if isinstance(kernel, int):  # AvgPool2d and AvgPool3d keep it as passed, AvgPool1d normalizes to a tuple
+        kernel = (kernel,) * (1 if isinstance(m, nn.AvgPool1d) else 3 if isinstance(m, nn.AvgPool3d) else 2)
     dims = len(kernel)
     stride = (m.stride,) * dims if isinstance(m.stride, int) else m.stride
     padding = (m.padding,) * dims if isinstance(m.padding, int) else m.padding
     windows = 1
     for size, output, k, s, p in zip(x[0].shape[-dims:], y.shape[-dims:], kernel, stride, padding):
         lower, upper = (-p, size + p) if m.count_include_pad else (0, size)
-        windows *= sum(max(min(i * s - p + k, upper) - max(i * s - p, lower), 0) for i in range(output))
-    m.total_ops += prod(x[0].shape[:-dims]) * windows + y.numel()  # one add per input, one divide per output
+        # Split into left-clipped [0, l), full-width [l, r), and right-clipped [r, output) windows.
+        l = min(output, max(0, (lower + p + s - 1) // s))
+        r = max(l, min(output, (upper + p - k) // s + 1))
+        w = (r - l) * k
+        for i in (*range(l), *range(r, output)):
+            w += max(min(i * s - p + k, upper) - max(i * s - p, lower), 0)
+        windows *= w
+    add_ops(m, prod(x[0].shape[:-dims]) * windows + y.numel())  # one add per input, one divide per output
 
 
 def count_adap_avgpool(m, x, y):
     """Calculate and update the total operation counts for an AdaptiveAvgPool layer from the windows it pools."""
-    # the windows nn.AdaptiveAvgPool* actually slices, per dimension: output j spans
-    # [j * I // O, ceil((j + 1) * I / O)), so their sizes are integral and unequal whenever O does not divide I.
-    # The input-over-output ratio this replaced was a float, which made total_ops fractional, and it was also
-    # smaller than the window it stood for.
-    # Every axis is walked, not only the pooled ones: an axis the layer leaves alone has one input per output, so
-    # it contributes its own length and the batch and channel counts fall out of the same product. That is what
-    # the pooled-axes slice had to multiply back by hand, and it needs no batch axis to be there to slice off.
-    m.total_ops += (
-        prod(
-            o if i == o else sum(-(-(j + 1) * i // o) - j * i // o for j in range(o))
-            for i, o in zip(x[0].shape, y.shape)
-        )
-        + y.numel()
-    )  # one add per pooled input, one divide per output
+    # Per axis, sum_{j=0}^{o-1} (ceil((j+1)*i/o) - floor(j*i/o)) telescopes to i + o - gcd(i, o), which also
+    # collapses to o for unpooled axes (i == o) and 0 when o == 0.
+    add_ops(m, prod(i + o - gcd(i, o) for i, o in zip(x[0].shape, y.shape)) + y.numel())
 
 
-# TODO: verify the accuracy
 def count_upsample(m, x, y):
     """Update total operations counter for upsampling layers based on the mode used."""
-    ops_per_element = {
-        "nearest": 0,
-        "nearest-exact": 0,
-        "linear": 5,
-        "bilinear": 11,
-        "bicubic": 259,
-        "trilinear": 31,
-    }.get(m.mode)
+    ops_per_element = _UPSAMPLE_OPS.get(m.mode)
     if ops_per_element is None:  # one lookup owns both the cost and whether the mode has one at all
         logging.getLogger(__name__).warning(f"mode {m.mode} is not implemented yet, take it a zero op")
         ops_per_element = 0
-    m.total_ops += ops_per_element * y.nelement()
+    add_ops(m, ops_per_element * y.nelement())
 
 
-# nn.Linear
 def count_linear(m, x, y):
     """Counts total operations for nn.Linear layers using input and output element dimensions."""
-    total_mul = m.in_features
-    # total_add = m.in_features - 1
-    # total_add += 1 if m.bias is not None else 0
-    num_elements = y.numel()
-
-    m.total_ops += calculate_linear(total_mul, num_elements)
+    add_ops(m, calculate_linear(m.in_features, y.numel()))
 
 
 def count_bilinear(m, x, y):
     """Count both contractions of each bilinear output."""
-    m.total_ops += calculate_linear((m.in1_features + 1) * m.in2_features, y.numel())
+    add_ops(m, calculate_linear((m.in1_features + 1) * m.in2_features, y.numel()))
 
 
 def count_multihead_attention(m: nn.MultiheadAttention, x, y):
@@ -171,4 +146,4 @@ def count_multihead_attention(m: nn.MultiheadAttention, x, y):
     projections = m.embed_dim * (2 * tgt_len * m.embed_dim + (attended - appended) * (m.kdim + m.vdim))
     attention = 2 * tgt_len * attended * m.embed_dim
     softmax = calculate_softmax(batch_size * m.num_heads * tgt_len, attended)
-    m.total_ops += batch_size * (projections + attention) + softmax
+    add_ops(m, batch_size * (projections + attention) + softmax)

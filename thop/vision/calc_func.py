@@ -3,6 +3,15 @@
 from torch.nn.parameter import UninitializedParameter
 
 
+def add_ops(m, ops):
+    """Add operations to m.total_ops, bypassing nn.Module.__setattr__ when stored directly in __dict__."""
+    d = m.__dict__
+    if "total_ops" in d:
+        d["total_ops"] += ops
+    else:
+        m.total_ops += ops
+
+
 def calculate_parameters(param_list):
     """Sum the element counts of an iterable of parameters, skipping any a lazy module has not created yet."""
     # a lazy module's parameters hold no elements until its first forward pass, and asking one for its

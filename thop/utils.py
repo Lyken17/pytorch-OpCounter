@@ -25,7 +25,7 @@ prYellow = colorful_print(print, color=COLOR_YELLOW)
 
 def clever_format(nums, format="%.2f"):
     """Formats numbers into human-readable strings with units (K for thousand, M for million, etc.)."""
-    if not isinstance(nums, Iterable):
+    if not isinstance(nums, Iterable) or getattr(nums, "ndim", 1) == 0:
         nums = [nums]
     clever_nums = []
 

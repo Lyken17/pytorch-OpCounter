@@ -25,11 +25,27 @@ def calculate_parameters(param_list):
 def calculate_zero_ops():
     return torch.DoubleTensor([int(0)])
 
-def calculate_conv2d_flops(input_size: list, output_size: list, kernel_size: list, groups: int, bias: bool = False):
+def calculate_conv_macs(input_size: list, output_size: list, kernel_size: list, groups: int):
+    """Estimate dense convolution MACs, excluding separate bias additions.
+
+    kernel_size is the full weight shape, including output/input channels.
+    Spatial dimensions can be 1D, 2D or 3D; inputs may be unbatched.
+    """
     # Channels immediately precede the spatial axes, with or without a batch.
     spatial = kernel_size[2:]
     in_c = input_size[-len(spatial) - 1]
     return l_prod(output_size) * (in_c // groups) * l_prod(spatial)
+
+
+def calculate_conv2d_flops(input_size: list, output_size: list, kernel_size: list, groups: int, bias: bool = False):
+    """Deprecated MAC-counting name; bias remains ignored for compatibility."""
+    warnings.warn(
+        "calculate_conv2d_flops returns MACs, not FLOPs; use calculate_conv_macs. "
+        "Separate bias additions are excluded.",
+        DeprecationWarning,
+        stacklevel=2,
+    )
+    return calculate_conv_macs(input_size, output_size, kernel_size, groups)
 
 
 def calculate_conv(bias, kernel_size, output_size, in_channel, group):

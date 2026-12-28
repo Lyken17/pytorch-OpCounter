@@ -1,4 +1,4 @@
-"""Dense matrix MACs for functional calls outside registered module rules."""
+"""Dense matrix MACs outside module rules, excluding bias adds and scaling."""
 
 from collections import defaultdict
 

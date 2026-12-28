@@ -9,8 +9,8 @@ class TestUtils:
         n, in_c, out_c = 1, 100, 200
         data = torch.randn(n, in_c)
         net = nn.ReLU()
-        flops, params = profile(net, inputs=(torch.randn(n, in_c), ))
-        print(flops, params)
-        assert flops == 0
+        macs, params = profile(net, inputs=(torch.randn(n, in_c), ))
+        print(macs, params)
+        assert macs == 0
 
     

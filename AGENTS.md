@@ -1,3 +1,5 @@
-# 提交与测试
+# Pull requests and testing
 
-除非用户明确要求，否则不要直接向 `main` 或 `master` 推送提交。请在独立分支上提交改动，创建 Pull Request（PR），然后等待 CI 测试完成并报告结果。
+Do not push directly to `main` or `master` unless the user explicitly requests it.
+Commit changes on a separate branch, open a pull request, and wait for CI to finish.
+Report the results to the user.

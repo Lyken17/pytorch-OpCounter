@@ -12,13 +12,14 @@ fp = open("thop/__version__.py", "r").read()
 VERSION = eval(fp.strip().split()[-1])
 
 requirements = [
-    "torch",
+    "torch>=2.1",
+    "numpy",
 ]
 
 # import subprocess
 # commit_hash = subprocess.check_output("git rev-parse HEAD", shell=True).decode('UTF-8').rstrip()
 # VERSION += "_" + str(int(commit_hash, 16))[:8]
-VERSION += "_" + datetime.datetime.now().strftime("%Y%m%d%H%M")[2:]
+VERSION += ".post" + datetime.datetime.now().strftime("%Y%m%d%H%M")[2:]
 print(VERSION)
 
 setup(
@@ -37,6 +38,7 @@ setup(
     #
     zip_safe=True,
     install_requires=requirements,
+    extras_require={"test": ["pytest", "torchvision", "transformers"]},
     # Classifiers
     classifiers=[
         "Programming Language :: Python :: 3",

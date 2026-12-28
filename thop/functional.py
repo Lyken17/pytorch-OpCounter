@@ -1,0 +1,54 @@
+"""Dense matrix MACs for functional calls outside registered module rules."""
+
+from collections import defaultdict
+
+import torch
+from torch.nn import functional as F
+from torch.overrides import TorchFunctionMode
+
+_MATMUL = {
+    torch.matmul,
+    torch.mm,
+    torch.bmm,
+    torch.Tensor.matmul,
+    torch.Tensor.__matmul__,
+    torch.Tensor.mm,
+    torch.Tensor.bmm,
+}
+
+
+class FunctionalCounter(TorchFunctionMode):
+    def __init__(self, rules):
+        super().__init__()
+        self.rules = rules
+        self.stack = []
+        self.macs = defaultdict(int)
+
+    def enter(self, module, inputs):
+        self.stack.append(module)
+
+    def leave(self, module, inputs, output):
+        self.stack.pop()
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        result = func(*args, **kwargs)
+        if not self.stack or self.stack[-1] in self.rules:
+            return result
+
+        def arg(index, name):
+            return args[index] if index < len(args) else kwargs[name]
+
+        if func in _MATMUL or func is F.linear:
+            macs = result.numel() * arg(0, "input").size(-1)
+        elif func in (torch.addmm, torch.Tensor.addmm):
+            # GPT-2 Conv1D uses addmm with a transposed weight layout.
+            macs = result.numel() * arg(1, "mat1").size(-1)
+        elif func is F.scaled_dot_product_attention:
+            query, key = arg(0, "query"), arg(1, "key")
+            # Q @ K.T and probabilities @ V, including grouped query heads.
+            macs = (query.numel() + result.numel()) * key.size(-2)
+        else:
+            return result
+        self.macs[self.stack[-1]] += macs
+        return result

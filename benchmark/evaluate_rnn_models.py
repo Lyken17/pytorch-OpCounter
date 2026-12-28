@@ -29,7 +29,7 @@ models = {
     ),
 }
 
-print("{} | {} | {}".format("Model", "Params(M)", "FLOPs(G)"))
+print("{} | {} | {}".format("Model", "Params(M)", "MAC-based ops(G)"))
 print("---|---|---")
 
 for name, model in models.items():

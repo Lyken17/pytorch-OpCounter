@@ -72,6 +72,14 @@ def normalization_macs(numel, weight, bias, input_stats, groups):
     return flops / 2
 
 
+def rms_norm_macs(numel, weight, groups):
+    """Count squares, means, normalization and optional learned scaling."""
+    if not numel:
+        return 0
+    # Each group also needs one epsilon addition and one reciprocal square root.
+    return (3 + int(weight is not None)) * numel / 2 + groups
+
+
 def calculate_relu_flops(input_size):
     # x[x < 0] = 0
     return 0

@@ -110,3 +110,19 @@ def test_mixed_normalization_layer_report():
     assert profile(model, (torch.ones(2, 3, 4),), verbose=False, ret_layer_info=True) == (
         114, 8, {"0": (24, 0, {}), "1": (90, 8, {})}
     )
+
+
+@pytest.mark.skipif(not hasattr(nn, "RMSNorm"), reason="Requires torch.nn.RMSNorm")
+@pytest.mark.parametrize(
+    "shape, normalized_shape, affine, expected",
+    [
+        ((2, 3, 4), 4, True, (54, 4)),
+        ((2, 3, 4), (3, 4), True, (50, 12)),
+        ((2, 3, 4), (3, 4), False, (38, 0)),
+        ((3,), 3, False, (5.5, 0)),
+        ((0, 4), 4, True, (0, 4)),
+    ],
+)
+def test_rms_norm(profiler, shape, normalized_shape, affine, expected):
+    model = nn.RMSNorm(normalized_shape, elementwise_affine=affine)
+    assert profiler(model, (torch.ones(shape),), verbose=False) == expected

@@ -18,7 +18,7 @@ def check_model(model, inputs, expected):
 def test_resnet50():
     models = pytest.importorskip("torchvision.models")
     model = models.resnet50(weights=None)
-    check_model(model, (torch.randn(1, 3, 224, 224),), 4_133_742_592)
+    check_model(model, (torch.randn(1, 3, 224, 224),), 4_111_514_624)
 
 
 def test_vision_transformer():
@@ -36,7 +36,7 @@ def test_vision_transformer():
     patches = 4 * 8 * 3 * 8 * 8
     attention = 4 * 5 * 8 * 8 + 2 * 5 * 5 * 8
     mlp = 2 * 5 * 8 * 16
-    norms = 3 * 4 * 5 * 8
+    norms = 3 * (7 * 5 * 8 + 2 * 5) / 2
     check_model(model, (torch.randn(1, 3, 16, 16),), patches + attention + mlp + norms + 8 * 3)
 
 
@@ -76,7 +76,7 @@ def test_transformers(architecture, backend):
     inputs = hf.BatchEncoding({"input_ids": tokens, "attention_mask": tokens})
     attention = 4 * 4 * 8 * 8 + 2 * 4 * 4 * 8
     mlp = 2 * 4 * 8 * 16
-    norms = 3 * 4 * 4 * 8
+    norms = 3 * (7 * 4 * 8 + 2 * 4) / 2
     check_model(model, inputs, attention + mlp + norms + head)
 
 

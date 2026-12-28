@@ -1,5 +1,6 @@
 import argparse
 import logging
+from math import prod
 from .calc_func import *
 import torch
 import torch.nn as nn
@@ -57,26 +58,32 @@ def count_convNd_ver2(m: _ConvNd, x, y: torch.Tensor):
     m.total_ops += calculate_conv(m.bias.nelement(), m.weight.nelement(), output_size)
 
 
-def count_normalization(m: nn.modules.batchnorm._BatchNorm, x, y):
-    # TODO: add test cases
-    # https://github.com/Lyken17/pytorch-OpCounter/issues/124
-    # y = (x - mean) / sqrt(eps + var) * weight + bias
+def count_normalization(m, x, y):
+    """Estimate logical normalization FLOPs / 2; see README's counting rules."""
     x = x[0]
-    # bn is by default fused in inference
-    flops = calculate_norm(x.numel())
-    if (getattr(m, 'affine', False) or getattr(m, 'elementwise_affine', False)):
-        flops *= 2
-    m.total_ops += flops
+    numel = x.numel()
+    if numel == 0:
+        return
 
+    if isinstance(m, nn.LayerNorm):
+        input_stats = True
+        groups = numel // prod(m.normalized_shape)
+    elif isinstance(m, nn.modules.instancenorm._InstanceNorm):
+        input_stats = m.training or not m.track_running_stats
+        spatial_dims = m._get_no_batch_dim() - 1
+        groups = numel // prod(x.shape[-spatial_dims:])
+    else:  # BatchNorm / SyncBatchNorm use batch statistics if buffers are absent.
+        input_stats = m.training or (m.running_mean is None and m.running_var is None)
+        groups = x.shape[1]
 
-# def count_layer_norm(m, x, y):
-#     x = x[0]
-#     m.total_ops += calculate_norm(x.numel())
-
-
-# def count_instance_norm(m, x, y):
-#     x = x[0]
-#     m.total_ops += calculate_norm(x.numel())
+    affine_ops = int(m.weight is not None) + int(m.bias is not None)
+    # Center and scale each element, treating a stored inverse std as precomputed.
+    flops = (2 + affine_ops) * numel
+    if input_stats:
+        # Two-pass mean/variance, reusing centered values: 5N + 2G FLOPs
+        # before affine, including epsilon addition and sqrt for each group.
+        flops += 3 * numel + 2 * groups
+    m.total_ops += flops / 2
 
 
 def count_prelu(m, x, y):

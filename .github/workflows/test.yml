@@ -13,11 +13,14 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v7
         with:
           python-version: "3.15"
       - run: python -m pip install build twine
       - run: bash build.sh --build-only
+      - run: python tests/check_versions.py
 
   test:
     name: Python ${{ matrix.python-version }}
@@ -31,6 +34,8 @@ jobs:
       OMP_NUM_THREADS: "2"
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}

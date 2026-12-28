@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=77", "setuptools-scm>=9.2"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "thop"
+dynamic = ["version"]
+description = "A tool to count the FLOPs of PyTorch model."
+readme = "README.md"
+license = "MIT"
+authors = [{name = "Ligeng Zhu", email = "ligeng.zhu+github@gmail.com"}]
+classifiers = ["Programming Language :: Python :: 3"]
+dependencies = ["torch>=2.1", "numpy"]
+
+[project.urls]
+Homepage = "https://github.com/Lyken17/pytorch-OpCounter/"
+
+[project.optional-dependencies]
+test = ["pytest", "torchvision", "transformers"]
+
+[tool.setuptools.packages.find]
+include = ["thop", "thop.*"]
+
+[tool.setuptools_scm]
+# Ignore historical date-based release tags.
+scm.git.describe_command = "git describe --dirty --tags --long --match v[0-9]*.[0-9]*.[0-9]*"

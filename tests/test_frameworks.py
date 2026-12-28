@@ -8,11 +8,12 @@ from thop import profile, profile_origin
 
 def check_model(model, inputs, expected):
     keys = list(model.state_dict())
-    macs, params = profile(model, inputs, verbose=False)
-    assert macs == expected
-    assert params == sum(p.numel() for p in model.parameters())
-    assert list(model.state_dict()) == keys
-    assert model.training
+    for backend in ("ModuleHook", "TorchDispatchMode"):
+        macs, params = profile(model, inputs, verbose=False, backend=backend)
+        assert macs == expected, backend
+        assert params == sum(p.numel() for p in model.parameters()), backend
+        assert list(model.state_dict()) == keys
+        assert model.training
 
 
 def test_resnet50():

@@ -4,12 +4,7 @@ import pytest
 import torch
 from torch import nn
 
-from thop import profile, profile_origin
-
-
-@pytest.fixture(params=[profile, profile_origin])
-def profiler(request):
-    return request.param
+from thop import profile
 
 
 BATCH_NORMS = [

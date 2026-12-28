@@ -76,14 +76,7 @@ def count_normalization(m, x, y):
         input_stats = m.training or (m.running_mean is None and m.running_var is None)
         groups = x.shape[1]
 
-    affine_ops = int(m.weight is not None) + int(m.bias is not None)
-    # Center and scale each element, treating a stored inverse std as precomputed.
-    flops = (2 + affine_ops) * numel
-    if input_stats:
-        # Two-pass mean/variance, reusing centered values: 5N + 2G FLOPs
-        # before affine, including epsilon addition and sqrt for each group.
-        flops += 3 * numel + 2 * groups
-    m.total_ops += flops / 2
+    m.total_ops += normalization_macs(numel, m.weight, m.bias, input_stats, groups)
 
 
 def count_prelu(m, x, y):

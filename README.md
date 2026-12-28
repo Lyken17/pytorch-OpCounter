@@ -263,64 +263,73 @@ To benchmark selected classifiers, run
 cleanup after errors and repeated profiling after changing layer widths. Its
 CUDA FP32/FP16 cases run when CUDA is available and skip on CPU-only machines.
 
-## Historical model results
+## Model benchmarks
 
-These tables predate the normalization convention above. Rerun the benchmark
-command for counts with the current rules.
+Each row covers one forward pass with batch size 1 and random weights.
+**Params** shows unique parameters in millions (M) or billions (B).
+**Ops (G)** shows billions of [MAC-based operations](#macs-flops-and-bias-additions)
+estimated by `TorchDispatchMode`.
 
-The implementation are adapted from `torchvision`. Following results can be obtained using [benchmark/evaluate_famous_models.py](benchmark/evaluate_famous_models.py).
-
-<p align="center">
 <table>
+<tr><th>CNNs</th><th>Large models</th></tr>
 <tr>
-<td>
+<td valign="top">
 
-Model | Params(M) | MAC-based ops(G)
----|---|---
-alexnet | 61.10 | 0.77
-vgg11 | 132.86 | 7.74
-vgg11_bn | 132.87 | 7.77
-vgg13 | 133.05 | 11.44
-vgg13_bn | 133.05 | 11.49
-vgg16 | 138.36 | 15.61
-vgg16_bn | 138.37 | 15.66
-vgg19 | 143.67 | 19.77
-vgg19_bn | 143.68 | 19.83
-resnet18 | 11.69 | 1.82
-resnet34 | 21.80 | 3.68
-resnet50 | 25.56 | 4.14
-resnet101 | 44.55 | 7.87
-resnet152 | 60.19 | 11.61
-wide_resnet101_2 | 126.89 | 22.84
-wide_resnet50_2 | 68.88 | 11.46
+| TorchVision · 224 × 224 | Params | Ops (G) |
+| --- | ---: | ---: |
+| AlexNet | 61.10M | 0.71 |
+| VGG-11 | 132.86M | 7.61 |
+| VGG-13 | 133.05M | 11.31 |
+| VGG-16 | 138.36M | 15.47 |
+| VGG-19 | 143.67M | 19.63 |
+| ResNet-18 | 11.69M | 1.82 |
+| ResNet-34 | 21.80M | 3.67 |
+| ResNet-50 | 25.56M | 4.11 |
+| ResNet-101 | 44.55M | 7.83 |
+| ResNet-152 | 60.19M | 11.56 |
+| MobileNet V2 | 3.50M | 0.31 |
 
 </td>
-<td>
+<td valign="top">
 
-Model | Params(M) | MAC-based ops(G)
----|---|---
-resnext50_32x4d | 25.03 | 4.29
-resnext101_32x8d | 88.79 | 16.54
-densenet121 | 7.98 | 2.90
-densenet161 | 28.68 | 7.85
-densenet169 | 14.15 | 3.44
-densenet201 | 20.01 | 4.39
-squeezenet1_0 | 1.25 | 0.82
-squeezenet1_1 | 1.24 | 0.35
-mnasnet0_5 | 2.22 | 0.14
-mnasnet0_75 | 3.17 | 0.24
-mnasnet1_0 | 4.38 | 0.34
-mnasnet1_3 | 6.28 | 0.53
-mobilenet_v2 | 3.50 | 0.33
-shufflenet_v2_x0_5 | 1.37 | 0.05
-shufflenet_v2_x1_0 | 2.28 | 0.15
-shufflenet_v2_x1_5 | 3.50 | 0.31
-shufflenet_v2_x2_0 | 7.39 | 0.60
-inception_v3 | 27.16 | 5.75
+| Diffusion · one step | Params | Ops (G) |
+| --- | ---: | ---: |
+| [SDXL Base 1.0](https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0) | 2.567B | 3,382.26 |
+| [Stable Diffusion 1.5](https://huggingface.co/stable-diffusion-v1-5/stable-diffusion-v1-5) | 0.860B | 401.92 |
+| [Z-Image-Turbo](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo) | 6.155B | 28,289.86 |
+
+| Qwen · 128 tokens | Params | Ops (G) |
+| --- | ---: | ---: |
+| [Qwen3.5-0.8B](https://huggingface.co/Qwen/Qwen3.5-0.8B) | 0.853B | 99.42 |
+| [Qwen3.5-2B](https://huggingface.co/Qwen/Qwen3.5-2B) | 2.213B | 243.98 |
+| [Qwen3.5-4B](https://huggingface.co/Qwen/Qwen3.5-4B) | 4.539B | 546.64 |
+| [Qwen3.5-9B](https://huggingface.co/Qwen/Qwen3.5-9B) | 9.410B | 1,024.18 |
+| [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B) | 27.357B | 3,304.83 |
+| [Qwen3.6-35B-A3B](https://huggingface.co/Qwen/Qwen3.6-35B-A3B) | 35.107B | 387.53 |
 
 </td>
 </tr>
-</p>
+</table>
+
+<details>
+<summary>Model selection and profiling settings · December 28, 2026</summary>
+
+- **CNNs** use TorchVision 0.29.2 classifiers on CPU with FP32 inputs.
+- **Diffusion** covers three distinct architectures from the top ten
+  [Hugging Face Diffusers text-to-image models by downloads](https://huggingface.co/models?library=diffusers&pipeline_tag=text-to-image&sort=downloads).
+  Both metrics cover only the denoiser, excluding text encoders, the VAE and
+  classifier-free guidance. SDXL uses 1024 × 1024 and SD 1.5 uses 512 × 512,
+  both with 77 text tokens. Z-Image-Turbo uses 1024 × 1024 and 128 text tokens.
+- **Qwen** lists the latest general-purpose release at each size under 40B
+  total parameters. [Qwen4-35B-A3B](https://huggingface.co/blog/qwen4) reaches
+  about 56B including its n-gram embeddings. Parameters cover the full
+  Transformers model, including the vision encoder. Ops cover a text-only
+  forward pass with SDPA and no KV cache. The 35B mixture-of-experts model
+  selects eight of its 256 routed experts per token.
+- All runs used PyTorch 2.16.0. Large models ran on CUDA with Diffusers
+  0.43.0 (FP32) or Transformers 5.27.1 (BF16, eager experts).
+
+</details>
 
 ## Building and releasing
 

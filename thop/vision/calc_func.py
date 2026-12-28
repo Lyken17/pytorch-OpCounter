@@ -58,6 +58,20 @@ def calculate_norm(input_size):
     """input is a number not a array or tensor"""
     return torch.DoubleTensor([2 * input_size])
 
+
+def normalization_macs(numel, weight, bias, input_stats, groups):
+    """Logical FLOPs / 2, shared by module and operator counters."""
+    if not numel:
+        return 0
+    affine_ops = int(weight is not None) + int(bias is not None)
+    # Center and scale each element, treating a stored inverse std as precomputed.
+    flops = (2 + affine_ops) * numel
+    if input_stats:
+        # Two-pass mean/variance reuse centered values, plus epsilon and sqrt.
+        flops += 3 * numel + 2 * groups
+    return flops / 2
+
+
 def calculate_relu_flops(input_size):
     # x[x < 0] = 0
     return 0

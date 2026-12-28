@@ -5,7 +5,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
-from thop import profile, profile_origin
+from thop import profile
 from thop.vision.calc_func import calculate_conv_macs, calculate_conv2d_flops
 
 
@@ -35,7 +35,6 @@ def test_legacy_conv_flops_name_preserves_call_and_value(bias):
         ) == 2160
 
 
-@pytest.mark.parametrize("profiler", [profile, profile_origin])
 @pytest.mark.parametrize("wrapped", [False, True])
 @pytest.mark.parametrize("bias", [False, True])
 @pytest.mark.parametrize(
@@ -58,9 +57,10 @@ def test_dense_bias_changes_parameters_not_macs(
     )
 
 
+@pytest.mark.parametrize("backend", ["ModuleHook", "TorchDispatchMode"])
 @pytest.mark.parametrize("kind", ["linear", "matmul", "addmm"])
 @pytest.mark.parametrize("bias", [False, True])
-def test_functional_dense_bias_uses_same_convention(kind, bias):
+def test_functional_dense_bias_uses_same_convention(kind, bias, backend):
     class Dense(nn.Module):
         def __init__(self):
             super().__init__()
@@ -76,7 +76,7 @@ def test_functional_dense_bias_uses_same_convention(kind, bias):
             result = x @ self.weight.T
             return result + self.bias if self.bias is not None else result
 
-    assert profile(Dense(), (torch.ones(2, 7, 3),), verbose=False) == (
+    assert profile(Dense(), (torch.ones(2, 7, 3),), verbose=False, backend=backend) == (
         210, 20 if bias else 15
     )
 

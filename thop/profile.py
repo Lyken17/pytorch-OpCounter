@@ -97,13 +97,22 @@ def profile(
     *,
     count_functional=True,
     kwargs=None,
+    backend="ModuleHook",
 ):
     """Return a MAC-based operation estimate and unique parameter count.
 
     Dense convolution/linear/matrix products exclude separate bias additions.
-    Other operators use the documented per-rule estimates; this is not a
-    complete scalar FLOPs count. Pass model keyword arguments via kwargs.
+    Other operators use the documented per-rule estimates. These estimates
+    omit some scalar FLOPs. Pass model keyword arguments via kwargs.
+
+    ModuleHook uses module rules and optional functional counting.
+    TorchDispatchMode attributes executed operators to the innermost module.
+    A custom module rule owns its whole subtree in either backend.
     """
+    if backend not in ("ModuleHook", "TorchDispatchMode"):
+        raise ValueError(f"Unknown backend {backend!r}. Choose 'ModuleHook' or 'TorchDispatchMode'.")
+    if backend == "TorchDispatchMode" and not count_functional:
+        raise ValueError("count_functional=False is only supported by backend='ModuleHook'")
     return _profile(
         model,
         inputs,
@@ -113,6 +122,7 @@ def profile(
         ret_layer_info=ret_layer_info,
         count_functional=count_functional,
         kwargs=kwargs,
+        backend=backend,
     )
 
 
@@ -160,6 +170,7 @@ def _profile(
     leaves_only=False,
     count_functional=False,
     kwargs=None,
+    backend="ModuleHook",
 ):
     custom_ops = custom_ops or {}
     ignored_params = set()
@@ -167,7 +178,13 @@ def _profile(
     reported = set()
     states = {module: module.training for module in model.modules()}
 
-    functional = FunctionalCounter(counts) if count_functional else None
+    dispatch = backend == "TorchDispatchMode"
+    if dispatch:
+        from .dispatch import DispatchCounter
+
+        counter = DispatchCounter(model if ret_layer_info else None, counts, verbose, report_missing)
+    else:
+        counter = FunctionalCounter(counts) if count_functional else None
     with ExitStack() as cleanup:
         for module, training in states.items():
             cleanup.callback(setattr, module, "training", training)
@@ -177,8 +194,8 @@ def _profile(
             if leaves_only and next(module.children(), None) is not None:
                 continue
             cls = type(module)
-            rule = custom_ops.get(cls, register_hooks.get(cls))
-            if cls not in reported:
+            rule = custom_ops.get(cls, None if dispatch else register_hooks.get(cls))
+            if cls not in reported and (not dispatch or rule is not None):
                 if rule is not None and (verbose or report_missing):
                     action = "Customize" if cls in custom_ops else "Register"
                     name = getattr(rule, "__qualname__", type(rule).__name__)
@@ -189,19 +206,21 @@ def _profile(
             if rule is not None:
                 counts[module] = torch.zeros(1, dtype=torch.float64, device="cpu")
                 hook = _counter_hook(rule, counts, ignored_params if cls in custom_ops else None)
+                if dispatch:
+                    hook = counter.custom_hook(hook)
                 handle = module.register_forward_hook(hook, with_kwargs=True)
                 cleanup.callback(handle.remove)
 
-            if functional is not None:
+            if counter is not None:
                 cleanup.callback(
-                    module.register_forward_pre_hook(functional.enter, prepend=True).remove
+                    module.register_forward_pre_hook(counter.enter, prepend=True).remove
                 )
                 cleanup.callback(
-                    module.register_forward_hook(functional.leave, always_call=True).remove
+                    module.register_forward_hook(counter.leave, always_call=True).remove
                 )
 
-        if functional is not None:
-            cleanup.enter_context(functional)
+        if counter is not None:
+            cleanup.enter_context(counter)
         with torch.no_grad():
             if kwargs is None:
                 kwargs = {}
@@ -219,31 +238,39 @@ def _profile(
             stacklevel=3,
         )
 
-    # A module shared across branches has already accumulated all its calls.
+    # Module hooks accumulate by instance. Dispatch tracks the actual call path.
     visited = set()
 
-    def collect(module):
-        if module in visited:
-            return 0, {}
-        visited.add(module)
-        ops = counts[module].item() if module in counts else 0
-        if functional is not None:
-            ops += functional.macs.get(module, 0)
+    def collect(module, path=""):
+        if dispatch:
+            ops = counter.macs.get(path, 0)
+        else:
+            if module in visited:
+                return 0, {}
+            visited.add(module)
+            ops = counts[module].item() if module in counts else 0
+            if counter is not None:
+                ops += counter.macs.get(module, 0)
         layers = {}
-        if module in counts and (
+        if not dispatch and module in counts and (
             type(module) in custom_ops or not isinstance(module, (nn.Sequential, nn.ModuleList))
         ):
             return ops, layers
         for name, child in module.named_children():
-            child_ops, children = collect(child)
+            child_ops, children = collect(child, f"{path}.{name}" if path else name)
+            # A child can also run directly, outside its parent's override.
+            if dispatch and module in counts and not child_ops:
+                continue
             ops += child_ops
             if ret_layer_info:
                 params = sum(p.numel() for p in child.parameters())
                 layers[name] = (child_ops, params, children)
         return ops, layers
 
-    ops, layers = collect(model)
     params = sum(p.numel() for p in model.parameters())
+    if dispatch and not ret_layer_info:
+        return sum(counter.macs.values()), params
+    ops, layers = collect(model)
     if ret_layer_info:
         return ops, params, layers
     return ops, params

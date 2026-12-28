@@ -47,6 +47,58 @@ OR
     macs, params = clever_format([macs, params], "%.3f")
     ```    
     
+## Choosing a profiling backend
+
+`profile` runs one evaluation forward pass. Both backends return a MAC-based
+operation estimate and a unique parameter count. Pass `ret_layer_info=True`
+to also get the layer tree.
+
+```python
+import torch
+from thop import profile
+
+model = torch.nn.Linear(4, 3)
+inputs = (torch.ones(2, 4),)
+assert profile(model, inputs, backend="ModuleHook") == (24, 15)
+assert profile(model, inputs, backend="TorchDispatchMode") == (24, 15)
+```
+
+- `ModuleHook` is the default. It combines module rules with selected Python
+  functions. Set `count_functional=False` to use only module rules.
+- `TorchDispatchMode` counts ATen operators on the executed path. For example,
+  it sees functional convolutions and `einsum` contractions lowered to `bmm`.
+  It requires functional counting and rejects `count_functional=False`.
+  Use `report_missing=True` to list unregistered operators once per call.
+
+In dispatch mode, module hooks track the active call stack. The innermost
+module owns each operation. Parent totals include child costs once. A
+`custom_ops` rule replaces all counting inside that module, including nested
+rules. Each call to a shared module contributes separately. Aliases under the
+same parent share one report entry.
+
+The [operator registry](thop/dispatch.py) covers dense products, convolutions,
+fused attention, common normalizations and selected pooling and activation
+operators. A fused attention rule includes the two dense products. If PyTorch
+decomposes attention, the matrix multiplication rules count them instead.
+Transposed convolutions use the input spatial size in dispatch mode. The
+module rule uses the output spatial size. Unregistered operators contribute
+zero. For example, both backends omit the elementwise arithmetic and reduction
+in a decomposed RMSNorm. Counts can vary with the kernels PyTorch selects.
+
+Run `python -m benchmark.compare_backends` (optionally `--device cuda`) to
+compare totals and print any differences in each module's own MACs. The
+benchmark uses random FP32 weights and needs about 27 GB for the Llama-7B
+weights alone. Input shapes are `1 × 3 × 224 × 224` for images and `1 × 128`
+for tokens. With PyTorch 2.16.0, TorchVision 0.29.2 and Transformers 5.27.1,
+the two backends agreed on CPU and CUDA.
+
+| Model | ModuleHook MAC-based ops | TorchDispatchMode MAC-based ops | Parameters (both) |
+| --- | ---: | ---: | ---: |
+| ResNet-50 | 4,111,514,624 | 4,111,514,624 | 25,557,032 |
+| ViT-B/16 | 17,577,071,549 | 17,577,071,549 | 86,567,656 |
+| BERT-base | 11,182,820,480 | 11,182,820,480 | 109,482,240 |
+| Llama-7B | 850,000,871,424 | 850,000,871,424 | 6,738,415,616 |
+
 ## MACs, FLOPs and bias additions
 
 The first value from `profile` / `profile_origin`, conventionally named `macs`,
@@ -116,7 +168,7 @@ or mapping of inputs. If both mappings supply the same name, Python raises
 
 - Parameters include frozen and unused weights. Shared parameters count once
   for the whole model. Per-layer counts include each layer's own subtree.
-- `profile` counts dense matrix products (`@`, `matmul`, `mm`, `bmm`, `addmm`),
+- The default `ModuleHook` backend counts dense matrix products (`@`, `matmul`, `mm`, `bmm`, `addmm`),
   functional linear projections and scaled dot-product attention in modules
   without a registered rule. Use `count_functional=False` for module rules only.
   A custom rule for a composite module should cover the entire module.

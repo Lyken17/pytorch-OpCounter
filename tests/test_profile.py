@@ -1,15 +1,14 @@
 import warnings
+from functools import partial
 
 import pytest
 import torch
 from torch import nn
 
-from thop import profile, profile_origin
+from thop import profile
 
 
-@pytest.fixture(params=[profile, profile_origin])
-def profiler(request):
-    return request.param
+dispatch_profile = pytest.param(partial(profile, backend="TorchDispatchMode"), id="dispatch")
 
 
 def test_root_linear(profiler):
@@ -32,7 +31,8 @@ def test_custom_params_warn_once_for_reused_layer(profiler):
     assert layer.total_params == 42
 
 
-def test_custom_params_on_composite_module():
+@pytest.mark.parametrize("profiler", [profile, dispatch_profile])
+def test_custom_params_on_composite_module(profiler):
     class Block(nn.Sequential):
         pass
 
@@ -42,7 +42,7 @@ def test_custom_params_on_composite_module():
 
     model = nn.Sequential(Block(nn.Conv2d(3, 3, 3)))
     with pytest.warns(UserWarning, match="Block.*total_params"):
-        result = profile(
+        result = profiler(
             model, (torch.ones(1, 3, 3, 3),), custom_ops={Block: custom}, ret_layer_info=True
         )
     assert result == (12315, 84, {"0": (12315, 84, {})})
@@ -116,11 +116,11 @@ def test_existing_attributes_and_failing_custom_hook(profiler):
     assert not model._forward_hooks and model.training
 
 
-def test_shared_module_across_branches():
+def test_shared_module_across_branches(profiler):
     layer = nn.Linear(4, 4)
     model = nn.Sequential(nn.Sequential(layer), nn.Sequential(layer))
     for _ in range(2):
-        assert profile(model, (torch.ones(1, 4),)) == (32, 20)
+        assert profiler(model, (torch.ones(1, 4),)) == (32, 20)
         assert not layer._forward_hooks
 
 
@@ -139,7 +139,8 @@ def test_functional_products_and_override():
     assert profile(model, inputs, custom_ops={Products: override}) == (7, 0)
 
 
-def test_keyword_cross_attention():
+@pytest.mark.parametrize("profiler", [profile, dispatch_profile])
+def test_keyword_cross_attention(profiler):
     model = nn.MultiheadAttention(8, 2, kdim=4, vdim=6, batch_first=True)
     inputs = {
         "query": torch.randn(2, 3, 8),
@@ -148,23 +149,25 @@ def test_keyword_cross_attention():
         "need_weights": False,
     }
     projections = 2 * (2 * 3 * 8 + 5 * (4 + 6)) * 8
-    assert profile(model, inputs)[0] == projections + 2 * 2 * 3 * 5 * 8
+    assert profiler(model, inputs)[0] == projections + 2 * 2 * 3 * 5 * 8
 
 
 def test_keyword_linear():
     assert profile(nn.Linear(4, 3), {"input": torch.randn(2, 4)}) == (24, 15)
 
 
-def test_mixed_cross_attention_inputs():
+@pytest.mark.parametrize("profiler", [profile, dispatch_profile])
+def test_mixed_cross_attention_inputs(profiler):
     model = nn.MultiheadAttention(8, 2, batch_first=True)
     query = torch.randn(2, 3, 8)
     context = torch.randn(2, 5, 8)
-    expected = profile(model, (query, context, context))
+    expected = profiler(model, (query, context, context))
     kwargs = {"key": context, "value": context, "need_weights": False}
-    assert profile(model, (query,), kwargs=kwargs) == expected
+    assert profiler(model, (query,), kwargs=kwargs) == expected
 
 
-def test_forward_kwargs_with_mapping_and_positional_custom_ops():
+@pytest.mark.parametrize("profiler", [profile, dispatch_profile])
+def test_forward_kwargs_with_mapping_and_positional_custom_ops(profiler):
     class Product(nn.Module):
         def forward(self, x, *, weight):
             return x @ weight
@@ -175,9 +178,9 @@ def test_forward_kwargs_with_mapping_and_positional_custom_ops():
     model = Product()
     inputs = {"x": torch.ones(2, 4)}
     kwargs = {"weight": torch.ones(4, 3)}
-    assert profile(model, inputs, kwargs=kwargs) == (24, 0)
-    assert profile(model, (inputs["x"],), {Product: override}, kwargs=kwargs) == (7, 0)
+    assert profiler(model, inputs, kwargs=kwargs) == (24, 0)
+    assert profiler(model, (inputs["x"],), {Product: override}, kwargs=kwargs) == (7, 0)
     assert set(inputs) == {"x"} and set(kwargs) == {"weight"}
     with pytest.raises(TypeError, match="multiple values"):
-        profile(model, inputs, kwargs={**inputs, **kwargs})
+        profiler(model, inputs, kwargs={**inputs, **kwargs})
     assert model.training and not model._forward_hooks and not model._forward_pre_hooks

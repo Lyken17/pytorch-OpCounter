@@ -92,6 +92,10 @@ def test_auto_requires_an_unambiguous_stack():
     manual = profile(model, inputs, repeat_blocks="model.layers")
     model.config = SimpleNamespace(text_config=SimpleNamespace(num_hidden_layers=8))
     assert profile(model, inputs, repeat_blocks=True) == manual
+    # Some wrappers expose text configuration without a separate decoder.
+    model.get_decoder = lambda: None
+    model.config = SimpleNamespace(get_text_config=lambda: SimpleNamespace(num_hidden_layers=8))
+    assert profile(model, inputs, repeat_blocks=True) == manual
 
 
 def test_auto_requires_a_repeated_structure():

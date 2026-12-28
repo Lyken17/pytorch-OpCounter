@@ -59,7 +59,9 @@ def _outer_lists(module, path):
 def _discover(model):
     # Multimodal models often also have a repeated vision encoder.
     get_decoder = getattr(model, "get_decoder", None)
-    decoder = get_decoder() if callable(get_decoder) else model
+    decoder = get_decoder() if callable(get_decoder) else None
+    if decoder is None:
+        decoder = model
     prefix = next((name for name, m in model.named_modules() if m is decoder), None)
     if prefix is None:
         raise ValueError(
@@ -77,7 +79,9 @@ def _discover(model):
         return candidates[0]
 
     config = getattr(decoder, "config", getattr(model, "config", None))
-    depth = getattr(getattr(config, "text_config", config), "num_hidden_layers", None)
+    get_text_config = getattr(config, "get_text_config", None)
+    text = get_text_config() if callable(get_text_config) else getattr(config, "text_config", config)
+    depth = getattr(text, "num_hidden_layers", None)
     matches = [candidate for candidate in candidates if len(candidate[1]) == depth]
     if len(matches) == 1:
         return matches[0]

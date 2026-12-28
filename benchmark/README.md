@@ -54,13 +54,15 @@ The script downloads only the [configuration](https://huggingface.co/Qwen/Qwen3.
 Use `--config /path/to/directory` with a local `config.json` to run offline.
 It initializes BF16 weights, profiles one text sequence of 128 tokens with
 SDPA and caching disabled, and counts all 27,356,728,560 parameters including
-the vision encoder. On a full run it checks both optimized profiles against
-the baseline for each backend, down to the individual layer entries.
+the vision encoder. Both `representative_blocks(model)` and
+`profile(..., repeat_blocks=True)` discover the decoder stack automatically.
+On a full run the script checks the executed block indices and compares both
+optimized profiles against each backend's baseline down to individual layers.
 
 | Backend | Full forward | Skip 62 blocks | Skip and allocate selectively | MAC-based ops in all three runs |
 | --- | ---: | ---: | ---: | ---: |
-| ModuleHook | 136.89 ms | 18.15 ms | 17.15 ms | 3,304,574,681,088 |
-| TorchDispatchMode | 165.70 ms | 16.58 ms | 16.68 ms | 3,304,832,237,568 |
+| ModuleHook | 140.26 ms | 16.90 ms | 15.98 ms | 3,304,574,681,088 |
+| TorchDispatchMode | 155.15 ms | 16.07 ms | 16.39 ms | 3,304,832,237,568 |
 | Peak allocated CUDA memory | 51.061 GiB | 51.061 GiB | 7.107 GiB | |
 
 Times are medians of 21 CUDA-synchronized `profile` calls after a warmup,

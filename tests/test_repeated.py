@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 import pytest
 import torch
 from torch import nn
@@ -62,6 +64,43 @@ def test_hybrid_stack(backend, details):
     assert fast == full
 
 
+def test_auto_prefers_decoder_and_ignores_nested_lists(capsys):
+    class Multimodal(Decoder):
+        def get_decoder(self):
+            return self.model
+
+    model = Multimodal()
+    model.vision = nn.ModuleList(nn.Linear(4, 4) for _ in range(8))
+    for block in model.model.layers:
+        block.experts = nn.ModuleList(nn.Linear(4, 4) for _ in range(8))
+    inputs = (torch.ones(2, 3, 4),)
+    full = profile(model, inputs, repeat_blocks=False, ret_layer_info=True)
+    assert model.calls == list(range(8))
+    model.calls.clear()
+    assert profile(model, inputs, repeat_blocks=True, ret_layer_info=True) == full
+    assert model.calls == [0, 3]
+    assert "2 of 8 blocks in model.layers" in capsys.readouterr().out
+
+
+def test_auto_requires_an_unambiguous_stack():
+    model = Decoder()
+    model.other = nn.ModuleList(nn.Linear(4, 4) for _ in range(12))
+    inputs = (torch.ones(2, 3, 4),)
+    with pytest.raises(ValueError, match=r"model\.layers.*other"):
+        profile(model, inputs, repeat_blocks=True)
+    assert not model.calls
+    manual = profile(model, inputs, repeat_blocks="model.layers")
+    model.config = SimpleNamespace(text_config=SimpleNamespace(num_hidden_layers=8))
+    assert profile(model, inputs, repeat_blocks=True) == manual
+
+
+def test_auto_requires_a_repeated_structure():
+    model = nn.Module()
+    model.stack = nn.ModuleList([nn.Linear(4, 8), nn.Linear(8, 4)])
+    with pytest.raises(ValueError, match="No repeated ModuleList"), representative_blocks(model):
+        pytest.fail("No repeated blocks to allocate")
+
+
 @pytest.mark.parametrize("backend", ["ModuleHook", "TorchDispatchMode"])
 def test_selective_allocation(backend):
     inputs = (torch.ones(2, 3, 4),)
@@ -73,14 +112,14 @@ def test_selective_allocation(backend):
     with torch.device("meta"):
         model = Decoder()
         model.head = nn.Linear(4, 4, bias=False)
-    with representative_blocks(model, "model.layers"):
+    with representative_blocks(model):
         model.to_empty(device="cpu")
         for p in model.parameters():
             nn.init.ones_(p)
     for i, block in enumerate(model.model.layers):
         assert block.proj.weight.is_meta == (i not in (0, 3))
 
-    assert profile(model, inputs, repeat_blocks="model.layers", **options) == full
+    assert profile(model, inputs, repeat_blocks=True, **options) == full
     assert model.calls == [0, 3]
 
 
@@ -175,4 +214,30 @@ def test_qwen_hybrid_decoder(backend):
     for i, layer in enumerate(model.layers):
         if i not in (0, 3):
             layer.to("meta")
-    assert profile(model, inputs, repeat_blocks="layers", **options) == full
+    assert profile(model, inputs, repeat_blocks=True, **options) == full
+
+
+@pytest.mark.parametrize("backend", ["ModuleHook", "TorchDispatchMode"])
+@pytest.mark.parametrize("architecture", ["llama", "gpt2", "bert"])
+def test_auto_transformer_stack(architecture, backend):
+    hf = pytest.importorskip("transformers")
+    config = {"vocab_size": 32, "use_cache": False}
+    if architecture == "gpt2":
+        model = hf.GPT2LMHeadModel(hf.GPT2Config(
+            **config, n_embd=16, n_layer=3, n_head=2, n_inner=32, bos_token_id=1, eos_token_id=2,
+        ))
+    else:
+        config.update(hidden_size=16, intermediate_size=32, num_hidden_layers=3, num_attention_heads=2)
+        if architecture == "llama":
+            model = hf.LlamaForCausalLM(hf.LlamaConfig(**config, num_key_value_heads=1))
+        else:
+            model = hf.BertModel(hf.BertConfig(**config))
+
+    inputs = {"input_ids": torch.ones(1, 8, dtype=torch.long)}
+    options = {"backend": backend, "verbose": False, "ret_layer_info": True}
+    full = profile(model, inputs, **options)
+    # Executing any duplicate would mix CPU inputs with meta weights.
+    (stack,) = (m for m in model.modules() if isinstance(m, nn.ModuleList) and len(m) == 3)
+    for block in stack[1:]:
+        block.to("meta")
+    assert profile(model, inputs, repeat_blocks=True, **options) == full

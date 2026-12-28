@@ -183,19 +183,27 @@ or mapping of inputs. If both mappings supply the same name, Python raises
 
 ### Profiling repeated decoder blocks (experimental)
 
-For a fixed-shape decoder, pass the path of its `nn.ModuleList` to either
-backend. This example assumes a Qwen3.8-27B model and text token IDs on
-the same device.
+Set `repeat_blocks=True` with either backend to find a stack of fixed-shape
+blocks automatically. The same call works across different layer names.
 
 ```python
 macs, params = profile(
     model,
     {"input_ids": tokens, "attention_mask": torch.ones_like(tokens), "use_cache": False},
-    repeat_blocks="model.language_model.layers",
+    repeat_blocks=True,
     backend="TorchDispatchMode",
     verbose=False,
 )
 ```
+
+THOP searches the decoder returned by `model.get_decoder()` when available,
+otherwise the whole model. It looks for outermost `nn.ModuleList` containers
+with repeated structures, ignoring nested lists such as experts inside a
+block. If several stacks match, THOP uses the configured text layer count
+(`num_hidden_layers`) to choose a unique match. If ambiguity remains, the
+error lists the candidate paths. Pass an explicit path such as
+`repeat_blocks="encoder.layer"` to select one. Omit the option or pass
+`False` for a full forward.
 
 THOP compares the module trees, public scalar and tuple settings, and shapes
 and dtypes of parameters and buffers. It runs the first block of each group
@@ -216,8 +224,10 @@ temporarily substitutes blocks.
 
 Skipping execution saves time. To also save weight memory, build an untied
 model on `meta` and initialize only the visible modules inside
-`thop.repeated.representative_blocks(model, path)`. The remaining weights stay
-on `meta`. See the [Qwen benchmark](benchmark/README.md#repeated-decoder-blocks)
+`thop.repeated.representative_blocks(model)`. This uses the same automatic
+selection. If you specify a path, pass it to both the context manager and
+`profile`. The remaining weights stay on `meta`.
+See the [Qwen benchmark](benchmark/README.md#repeated-decoder-blocks)
 for the low-memory example and full-pass comparison.
 
 ## CLIP parameters and profiling devices

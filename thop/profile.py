@@ -114,8 +114,9 @@ def profile(
     TorchDispatchMode attributes executed operators to the innermost module.
     A custom module rule owns its whole subtree in either backend.
 
-    Pass repeat_blocks as the path to a ModuleList of stateless, fixed-shape
-    decoder blocks to estimate identical blocks from one call per structure.
+    Set repeat_blocks=True to discover a stack of stateless, fixed-shape
+    blocks or pass a ModuleList path to select one explicitly. THOP estimates
+    repeated blocks from one call per structure. The default runs every block.
     Only use this when tensor values and layer indices cannot change the cost.
     """
     if backend not in ("ModuleHook", "TorchDispatchMode"):
@@ -190,10 +191,12 @@ def _profile(
     dispatch = backend == "TorchDispatchMode"
     with ExitStack() as cleanup:
         blocks, repeats = None, {}
-        if repeat_blocks is not None:
+        if repeat_blocks is not None and repeat_blocks is not False:
             from .repeated import _skip_repeats
 
-            blocks, repeats = cleanup.enter_context(_skip_repeats(model, repeat_blocks, custom_ops))
+            blocks, repeats = cleanup.enter_context(
+                _skip_repeats(model, repeat_blocks, custom_ops, verbose)
+            )
 
         if dispatch:
             from .dispatch import DispatchCounter

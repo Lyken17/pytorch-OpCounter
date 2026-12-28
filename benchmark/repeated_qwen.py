@@ -13,7 +13,6 @@ from thop import profile
 from thop.repeated import representative_blocks
 
 MODEL = "Qwen/Qwen3.8-27B"
-LAYERS = "model.language_model.layers"
 
 
 def build(config, selective):
@@ -25,16 +24,15 @@ def build(config, selective):
     if selective:
         # Qwen has untied weights. Initialize everything outside the decoder
         # stack (including vision), plus one decoder per distinct structure.
-        with representative_blocks(model, LAYERS), torch.device("cuda"):
+        with representative_blocks(model), torch.device("cuda"):
             model.to_empty(device="cuda")
             model.apply(model._init_weights)
     return model.eval()
 
 
-def measure(model, inputs, backend, mode, runs):
-    path = None if mode == "full" else LAYERS
-    options = {"backend": backend, "verbose": False, "repeat_blocks": path}
-    indices = {block: i for i, block in enumerate(model.get_submodule(LAYERS))}
+def measure(model, layers, inputs, backend, mode, runs):
+    options = {"backend": backend, "verbose": False, "repeat_blocks": mode != "full"}
+    indices = {block: i for i, block in enumerate(layers)}
     calls = []
 
     def record(module, args):
@@ -80,14 +78,15 @@ def main():
     references = {}
     for selective in ([True] if args.selective_only else [False, True]):
         model = build(config, selective)
-        layers = model.get_submodule(LAYERS)
+        # Independently identify Qwen's decoder list for the call-count check.
+        (layers,) = (m for m in model.get_decoder().modules() if isinstance(m, torch.nn.ModuleList))
         resident = [i for i, block in enumerate(layers) if next(block.parameters()).is_cuda]
         print(f"{len(resident)}/{len(layers)} decoder blocks on GPU", flush=True)
         for backend in ("ModuleHook", "TorchDispatchMode"):
             if not selective:
-                references[backend] = measure(model, inputs, backend, "full", args.runs)
+                references[backend] = measure(model, layers, inputs, backend, "full", args.runs)
             mode = "selective" if selective else "repeated"
-            result = measure(model, inputs, backend, mode, args.runs)
+            result = measure(model, layers, inputs, backend, mode, args.runs)
             if backend in references:
                 # Check every layer, including attribution outside the stack.
                 assert result == references[backend]

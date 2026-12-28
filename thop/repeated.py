@@ -36,36 +36,85 @@ def _structure(block):
     )
 
 
-def _groups(model, path):
-    if not isinstance(path, str):
-        raise TypeError("repeat_blocks must be the path to a ModuleList")
-    blocks = model.get_submodule(path)
-    if not isinstance(blocks, nn.ModuleList):
-        raise TypeError(f"{path!r} must point to a ModuleList")
-
-    occurrences = Counter(m for _, m in model.named_modules(remove_duplicate=False))
+def _repetitions(blocks):
     first = {}
     repeats = {}
     for i, block in enumerate(blocks):
+        index = first.setdefault(_structure(block), i)
+        if i != index:
+            repeats[i] = index
+    return repeats
+
+
+def _outer_lists(module, path):
+    # Never select an expert bank nested inside a decoder stack.
+    if isinstance(module, nn.ModuleList):
+        if len(module) > 1:
+            yield path, module
+        return
+    for name, child in module.named_children():
+        yield from _outer_lists(child, f"{path}.{name}" if path else name)
+
+
+def _discover(model):
+    # Multimodal models often also have a repeated vision encoder.
+    get_decoder = getattr(model, "get_decoder", None)
+    decoder = get_decoder() if callable(get_decoder) else model
+    prefix = next((name for name, m in model.named_modules() if m is decoder), None)
+    if prefix is None:
+        raise ValueError(
+            "get_decoder() did not return a registered module. Specify repeat_blocks by path."
+        )
+
+    candidates = [
+        (path, blocks, repeats)
+        for path, blocks in _outer_lists(decoder, prefix)
+        if (repeats := _repetitions(blocks))
+    ]
+    if not candidates:
+        raise ValueError("No repeated ModuleList found. Specify repeat_blocks by path or disable it.")
+    if len(candidates) == 1:
+        return candidates[0]
+
+    config = getattr(decoder, "config", getattr(model, "config", None))
+    depth = getattr(getattr(config, "text_config", config), "num_hidden_layers", None)
+    matches = [candidate for candidate in candidates if len(candidate[1]) == depth]
+    if len(matches) == 1:
+        return matches[0]
+    paths = ", ".join(path for path, _, _ in candidates)
+    raise ValueError(f"Multiple repeated ModuleLists ({paths}). Specify repeat_blocks by path.")
+
+
+def _groups(model, path):
+    if path is True:
+        path, blocks, repeats = _discover(model)
+    elif isinstance(path, str):
+        blocks = model.get_submodule(path)
+        if not isinstance(blocks, nn.ModuleList):
+            raise TypeError(f"{path!r} must point to a ModuleList")
+        repeats = _repetitions(blocks)
+    else:
+        raise TypeError("Use True to discover repeated blocks or provide a ModuleList path")
+
+    occurrences = Counter(m for _, m in model.named_modules(remove_duplicate=False))
+    for block in blocks:
         for module in block.modules():
             if occurrences[module] > 1:
                 raise ValueError("Repeated blocks must not share modules. Tied parameters are OK.")
             if module._forward_hooks or module._forward_pre_hooks or "forward" in vars(module):
                 raise ValueError("Repeated blocks must not have hooks or instance forward overrides")
-        index = first.setdefault(_structure(block), i)
-        if i != index:
-            repeats[i] = index
-    return blocks, repeats
+    return path, blocks, repeats
 
 
 @contextmanager
-def representative_blocks(model, path):
+def representative_blocks(model, path=None):
     """Hide duplicate blocks while allocating an untied model built on meta.
 
+    Discover the stack by default, or provide an explicit ModuleList path.
     Initialize the visible modules inside the context. The skipped blocks are
-    restored on exit. Pass the same path to profile(repeat_blocks=...).
+    restored on exit. Use the same selection in profile(repeat_blocks=...).
     """
-    blocks, repeats = _groups(model, path)
+    _, blocks, repeats = _groups(model, True if path is None else path)
     # to_empty can silently break aliases, including across the hidden blocks.
     params = [id(p) for _, p in model.named_parameters(remove_duplicate=False)]
     if len(set(params)) != len(params):
@@ -112,9 +161,11 @@ class _Skip(nn.Module):
 
 
 @contextmanager
-def _skip_repeats(model, path, custom_ops):
+def _skip_repeats(model, path, custom_ops, verbose):
     """Keep list indices intact so each representative gets its own mask."""
-    blocks, repeats = _groups(model, path)
+    path, blocks, repeats = _groups(model, path)
+    if verbose:
+        print(f"[INFO] Profiling {len(blocks) - len(repeats)} of {len(blocks)} blocks in {path}.")
     if custom_ops and repeats:
         for name, module in model.named_modules():
             ancestor = not name or path == name or path.startswith(name + ".")

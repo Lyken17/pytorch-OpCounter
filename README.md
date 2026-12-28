@@ -19,17 +19,25 @@ OR
     macs, params = profile(model, inputs=(input, ))
     ```    
 
-* Define the rule for 3rd party module.
+* Define a custom MAC rule for a module.
     ```python
-    class YourModule(nn.Module):
-        # your definition
-    def count_your_model(model, x, y):
-        # your rule here
-    
-    input = torch.randn(1, 3, 224, 224)
-    macs, params = profile(model, inputs=(input, ), 
-                            custom_ops={YourModule: count_your_model})
+    import torch
+    from thop import profile
+
+    def count_linear(module, inputs, output):
+        module.total_ops += output.numel() * module.in_features
+
+    layer = torch.nn.Linear(4, 4, bias=False)
+    model = torch.nn.Sequential(layer, layer)
+    macs, params = profile(model, (torch.ones(1, 4),), custom_ops={torch.nn.Linear: count_linear})
+    # Two calls cost 32 MACs and share the same 16 parameters.
     ```
+
+    Update only `module.total_ops` in a custom rule. THOP counts unique registered
+    parameters from `model.parameters()`, including frozen and unused weights.
+    The temporary `module.total_params` attribute is available for compatibility.
+    Leaving it nonzero has no effect on the result and triggers one `UserWarning`
+    per profiling call, even if a layer runs multiple times.
     
 * Improve the output readability
 

@@ -54,7 +54,14 @@ model = BertModel(BertConfig(hidden_size=64, num_hidden_layers=2,
                              num_attention_heads=4, intermediate_size=128))
 tokens = torch.ones(1, 16, dtype=torch.long)
 macs, params = profile(model, {"input_ids": tokens, "attention_mask": tokens})
+
+# Equivalent call with positional and keyword arguments:
+macs, params = profile(model, (tokens,), kwargs={"attention_mask": tokens})
 ```
+
+Use `kwargs=` to pass extra keyword arguments to the model alongside a tuple
+or mapping of inputs. If both mappings supply the same name, Python raises
+`TypeError` as it would for a direct call to the model.
 
 - Parameters include frozen and unused weights. Shared parameters count once
   for the whole model. Per-layer counts include each layer's own subtree.

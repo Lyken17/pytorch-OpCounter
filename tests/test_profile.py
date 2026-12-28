@@ -109,3 +109,31 @@ def test_keyword_cross_attention():
 
 def test_keyword_linear():
     assert profile(nn.Linear(4, 3), {"input": torch.randn(2, 4)}) == (24, 15)
+
+
+def test_mixed_cross_attention_inputs():
+    model = nn.MultiheadAttention(8, 2, batch_first=True)
+    query = torch.randn(2, 3, 8)
+    context = torch.randn(2, 5, 8)
+    expected = profile(model, (query, context, context))
+    kwargs = {"key": context, "value": context, "need_weights": False}
+    assert profile(model, (query,), kwargs=kwargs) == expected
+
+
+def test_forward_kwargs_with_mapping_and_positional_custom_ops():
+    class Product(nn.Module):
+        def forward(self, x, *, weight):
+            return x @ weight
+
+    def override(module, inputs, output):
+        module.total_ops += 7
+
+    model = Product()
+    inputs = {"x": torch.ones(2, 4)}
+    kwargs = {"weight": torch.ones(4, 3)}
+    assert profile(model, inputs, kwargs=kwargs) == (24, 0)
+    assert profile(model, (inputs["x"],), {Product: override}, kwargs=kwargs) == (7, 0)
+    assert set(inputs) == {"x"} and set(kwargs) == {"weight"}
+    with pytest.raises(TypeError, match="multiple values"):
+        profile(model, inputs, kwargs={**inputs, **kwargs})
+    assert model.training and not model._forward_hooks and not model._forward_pre_hooks

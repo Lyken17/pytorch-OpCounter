@@ -147,3 +147,21 @@ inception_v3 | 27.16 | 5.75
 </td>
 </tr>
 </p>
+
+## Building and releasing
+
+Use a full Git checkout with tags. Install the build tools with
+`python -m pip install build twine`, then run `bash build.sh --build-only`
+to build and check the source distribution and wheel without uploading.
+
+- Create a stable Git tag such as `v0.1.2` on the release commit and publish
+  a GitHub Release for that tag. The publish workflow checks that both
+  distributions have version `0.1.2` before uploading to PyPI. Prereleases
+  are skipped. The historical date-based tag is ignored.
+- Between tags, setuptools-scm derives a development version from the next
+  patch number, commit distance and Git hash. Before the first version tag,
+  the default development version can sort below existing PyPI releases.
+- Build from a Git checkout or the published sdist. The sdist preserves its
+  version without Git. A plain source ZIP lacks this metadata.
+- `thop.__version__` reports the installed distribution version. Reinstall
+  editable checkouts after changing tags to refresh the metadata.

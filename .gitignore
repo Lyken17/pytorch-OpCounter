@@ -3,9 +3,7 @@ fx_explore/
 # *test*
 *.t7
 *.pth
-# only keep the setup.py under root folder
 ./*.py
-!./setup.py
 
 .idea/
 # Byte-compiled / optimized / DLL files

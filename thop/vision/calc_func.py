@@ -26,12 +26,10 @@ def calculate_zero_ops():
     return torch.DoubleTensor([int(0)])
 
 def calculate_conv2d_flops(input_size: list, output_size: list, kernel_size: list, groups: int, bias: bool = False):
-    # n, out_c, oh, ow = output_size
-    # n, in_c, ih, iw = input_size
-    # out_c, in_c, kh, kw = kernel_size
-    in_c = input_size[1]
-    g = groups
-    return l_prod(output_size) * (in_c // g) * l_prod(kernel_size[2:])
+    # Channels immediately precede the spatial axes, with or without a batch.
+    spatial = kernel_size[2:]
+    in_c = input_size[-len(spatial) - 1]
+    return l_prod(output_size) * (in_c // groups) * l_prod(spatial)
 
 
 def calculate_conv(bias, kernel_size, output_size, in_channel, group):

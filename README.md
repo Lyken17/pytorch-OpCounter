@@ -83,6 +83,53 @@ or mapping of inputs. If both mappings supply the same name, Python raises
   `einsum` and third-party fused kernels may be missed.
 - The older `profile_origin` entry point only applies leaf module rules.
 
+## Normalization counting convention
+
+`profile` and `profile_origin` run the model in evaluation mode and restore its
+previous training flags afterward. Their normalization module hooks report
+**MAC-equivalents**, defined as logical scalar FLOPs divided by two. This is an
+arithmetic estimate, not a count of hardware MAC instructions or fused kernels.
+Each scalar add, subtract, multiply, divide and square root counts as one FLOP.
+
+Let `N` be the number of input elements, `G` the number of independent statistics
+groups, and `A` the number of affine operations present: one for `weight` and one
+for `bias` (0, 1 or 2 total).
+
+The statistics behavior follows PyTorch's [BatchNorm](https://docs.pytorch.org/docs/stable/generated/torch.nn.BatchNorm2d.html),
+[LayerNorm](https://docs.pytorch.org/docs/stable/generated/torch.nn.LayerNorm.html)
+and [InstanceNorm](https://docs.pytorch.org/docs/stable/generated/torch.nn.InstanceNorm2d.html)
+definitions. The arithmetic estimates below are THOP's reporting convention.
+
+| Statistics used during profiling | Logical FLOPs | Reported MAC-equivalents |
+| --- | --- | --- |
+| Stored running statistics | `(2 + A) * N` | `(2 + A) * N / 2` |
+| Statistics computed from the input | `(5 + A) * N + 2 * G` | `(5 + A) * N / 2 + G` |
+
+- BatchNorm and SyncBatchNorm use running statistics when available, otherwise
+  input statistics with one group per channel. Running statistics treat the
+  inverse standard deviation as precomputed: centering and scaling cost `2N`
+  FLOPs. Affine multiplication and addition are counted separately, without
+  folding them into constants or fusing the layer into a preceding convolution.
+- LayerNorm always uses input statistics, including in eval mode. Each block of
+  `normalized_shape` elements is one group. A two-pass reference calculation
+  costs `N` FLOPs for means, `N` for centering, `2N` for biased variances, `2G`
+  for epsilon addition and square root, and `N` for normalization. Centered
+  values are reused for variance and normalization.
+- InstanceNorm uses one group per sample and channel (also for unbatched inputs).
+  Its default `track_running_stats=False` computes input statistics in eval mode;
+  enabling running statistics uses the first row of the table during profiling.
+- Only existing affine parameters contribute. For example, LayerNorm with
+  `bias=False` adds the weight multiplication but no bias addition. Empty inputs
+  contribute zero; small reductions can produce half-integer MAC-equivalents.
+
+For input `(2, 3, 4)`, BatchNorm without affine reports 24 MAC-equivalents
+(48 FLOPs) using running statistics. LayerNorm over the last dimension without
+affine reports 66 (132 FLOPs); with both weight and bias it reports 90 (180 FLOPs).
+These formulas describe the normalization contribution only: multiplying a
+whole-model result by two does not guarantee a complete FLOPs count, since other
+rules have their own coverage and conventions. The legacy FX and ONNX profilers
+use separate counting rules.
+
 ## Testing
 
 Install a matching PyTorch and TorchVision pair, then run
@@ -92,7 +139,10 @@ use randomly initialized models and require no network access after installation
 To benchmark selected classifiers, run
 `python -m benchmark.evaluate_famous_models resnet50 vit_b_16`.
 
-## Results of Recent Models
+## Historical model results
+
+These tables predate the normalization convention above. Rerun the benchmark
+command for counts with the current rules.
 
 The implementation are adapted from `torchvision`. Following results can be obtained using [benchmark/evaluate_famous_models.py](benchmark/evaluate_famous_models.py).
 

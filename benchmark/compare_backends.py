@@ -29,7 +29,7 @@ def compare(name, model, inputs):
     for path in sorted(left.keys() | right.keys()):
         delta = right.get(path, 0) - left.get(path, 0)
         if delta:
-            print(f"  {path}  {delta:+,} MACs")
+            print(f"  {path}  {delta:+,} MAC-based ops")
 
 
 if __name__ == "__main__":
@@ -37,7 +37,7 @@ if __name__ == "__main__":
     parser.add_argument("--device", default="cpu", choices=("cpu", "cuda"))
     args = parser.parse_args()
     torch.manual_seed(0)
-    print("Model | Hook MACs | Dispatch MACs | Delta | Hook params | Dispatch params")
+    print("Model | Hook MAC-based ops | Dispatch MAC-based ops | Delta | Hook params | Dispatch params")
     print("---|---:|---:|---:|---:|---:")
     with torch.device(args.device):
         image = torch.randn(1, 3, 224, 224)

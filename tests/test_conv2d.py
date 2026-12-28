@@ -16,8 +16,8 @@ class TestUtils:
 
         _, _, oh, ow = out.shape
 
-        flops, params = profile(net, inputs=(data, ))
-        assert flops == 810000, f"{flops} v.s. {810000}"
+        macs, params = profile(net, inputs=(data, ))
+        assert macs == 810000, f"{macs} v.s. {810000}"
 
     def test_conv2d(self):
         n, in_c, ih, iw =  1, 3, 32, 32   # torch.randint(1, 10, (4,)).tolist()
@@ -30,8 +30,8 @@ class TestUtils:
 
         _, _, oh, ow = out.shape
 
-        flops, params = profile(net, inputs=(data, ))
-        assert flops == 810000, f"{flops} v.s. {810000}"
+        macs, params = profile(net, inputs=(data, ))
+        assert macs == 810000, f"{macs} v.s. {810000}"
     
     def test_conv2d_random(self):
         for i in range(10):
@@ -47,9 +47,9 @@ class TestUtils:
 
             _, _, oh, ow = out.shape
 
-            flops, params = profile(net, inputs=(data, ))
-            print(flops, params)
-            assert flops == n * out_c * oh * ow // g * in_c * kh * kw , f"{flops} v.s. {n * out_c * oh * ow // g * in_c * kh * kw}"
+            macs, params = profile(net, inputs=(data, ))
+            print(macs, params)
+            assert macs == n * out_c * oh * ow // g * in_c * kh * kw , f"{macs} v.s. {n * out_c * oh * ow // g * in_c * kh * kw}"
 
 @pytest.mark.parametrize(
     "layer,shape",

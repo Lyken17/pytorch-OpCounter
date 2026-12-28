@@ -83,7 +83,7 @@ register_hooks = {
 
 
 def profile_origin(model, inputs, custom_ops=None, verbose=True, report_missing=False):
-    """Legacy entry point that only attaches rules to leaf modules."""
+    """Return a MAC-based estimate and parameter count using leaf module rules."""
     return _profile(model, inputs, custom_ops, verbose, report_missing, leaves_only=True)
 
 
@@ -99,7 +99,11 @@ def profile(
     kwargs=None,
     backend="ModuleHook",
 ):
-    """Return MACs and unique parameters for one evaluation forward pass.
+    """Return a MAC-based operation estimate and unique parameter count.
+
+    Dense convolution/linear/matrix products exclude separate bias additions.
+    Other operators use the documented per-rule estimates. These estimates
+    omit some scalar FLOPs. Pass model keyword arguments via kwargs.
 
     ModuleHook uses module rules and optional functional counting.
     TorchDispatchMode attributes executed operators to the innermost module.

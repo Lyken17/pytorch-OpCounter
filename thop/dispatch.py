@@ -1,14 +1,13 @@
 """Forward MAC rules for operators observed by TorchDispatchMode."""
 
 from collections import defaultdict
-from math import prod
 
 import torch
 from torch import nn
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from .utils import prRed
-from .vision.calc_func import normalization_macs
+from .vision.calc_func import calculate_conv_macs, normalization_macs
 
 
 MAC_RULES = {}
@@ -44,10 +43,13 @@ def _addbmm(args, out, module):
 
 @_register("convolution", "_convolution")
 def _convolution(args, out, module):
-    # Grouping is already reflected in the weight. A transposed convolution
-    # distributes each input element across a kernel of output channels.
-    transposed = args[6]
-    return (args[0] if transposed else out).numel() * prod(args[1].shape[1:])
+    # A transposed convolution distributes each input element across a kernel
+    # of output channels, reversing the input and output roles in the formula.
+    x, weight = args[:2]
+    transposed, groups = args[6], args[8]
+    if transposed:
+        x, out = out, x
+    return calculate_conv_macs(x.shape, out.shape, weight.shape, groups)
 
 
 @_register("native_batch_norm", "cudnn_batch_norm", "miopen_batch_norm")

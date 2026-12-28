@@ -49,8 +49,9 @@ OR
     
 ## Choosing a profiling backend
 
-`profile` runs one evaluation forward pass. Both backends return MACs and
-unique parameter counts. Pass `ret_layer_info=True` to also get the layer tree.
+`profile` runs one evaluation forward pass. Both backends return a MAC-based
+operation estimate and a unique parameter count. Pass `ret_layer_info=True`
+to also get the layer tree.
 
 ```python
 import torch
@@ -91,12 +92,55 @@ weights alone. Input shapes are `1 × 3 × 224 × 224` for images and `1 × 128`
 for tokens. With PyTorch 2.16.0, TorchVision 0.29.2 and Transformers 5.27.1,
 the two backends agreed on CPU and CUDA.
 
-| Model | ModuleHook MACs | TorchDispatchMode MACs | Parameters (both) |
+| Model | ModuleHook MAC-based ops | TorchDispatchMode MAC-based ops | Parameters (both) |
 | --- | ---: | ---: | ---: |
 | ResNet-50 | 4,111,514,624 | 4,111,514,624 | 25,557,032 |
 | ViT-B/16 | 17,577,071,549 | 17,577,071,549 | 86,567,656 |
 | BERT-base | 11,182,820,480 | 11,182,820,480 | 109,482,240 |
 | Llama-7B | 850,000,871,424 | 850,000,871,424 | 6,738,415,616 |
+
+## MACs, FLOPs and bias additions
+
+The first value from `profile` / `profile_origin`, conventionally named `macs`,
+is a **MAC-based operation estimate**. The second is the number of unique model
+parameters. A MAC is a multiply-accumulate operation; scalar FLOPs count
+individual floating-point operations. The first return value is not a complete
+scalar FLOPs count, and cross-library names such as "FLOPs" do not guarantee the
+same convention.
+
+| Rule | Contribution to the first return value | Separate bias addition |
+| --- | --- | --- |
+| Conv1d/2d/3d | `output.numel() * (in_channels / groups) * kernel_volume` MACs | Excluded |
+| Linear / functional linear | `output.numel() * in_features` MACs | Excluded |
+| Matrix products, including `addmm` | Dense product MACs | Bias/input addition and separate scaling excluded |
+| Normalization | Logical FLOPs / 2, as detailed below | Affine operations included in that estimate |
+
+Dense counts include the batch, sequence and spatial output dimensions. Bias
+**parameters** still contribute to the parameter total. The bias rule above is
+for dense products, not a blanket exclusion from every operator: other hooks,
+such as recurrent, pooling and elementwise rules, retain their operator-specific
+estimates. Benchmarks label the aggregate **MAC-based ops**, rather than FLOPs.
+Legacy FX/ONNX profilers have separate rules.
+
+For `Conv2d(3, 5, 3, bias=True)` and input `(1, 3, 6, 6)`, the output is
+`(1, 5, 4, 4)`: 80 outputs, each with 27 products. THOP returns **2,160 MACs and
+140 parameters**. Disabling bias keeps 2,160 MACs and changes the parameter count
+to 135. There are also **80 separate bias additions**; adding these to the MAC
+count gives 2,240 mixed operations, not 2,240 scalar FLOPs.
+
+Converting to FLOPs requires an explicit arithmetic convention. Counting each
+MAC as two FLOPs gives 4,320 for the dense product estimate; counting 80 bias
+additions separately gives 4,400. A minimal scalar dot product instead uses 27
+multiplications and 26 reduction additions per output, plus one bias addition,
+giving `80 * (27 + 26 + 1) = 4,320` FLOPs. The two-per-MAC convention counts an
+accumulation for every product, including the first. Kernel fusion and actual
+instructions can differ. Multiplying a whole-model estimate by two therefore
+does not guarantee complete or exact FLOPs.
+
+The convolution helper is named `calculate_conv_macs`, covering 1D/2D/3D shapes.
+`calculate_conv2d_flops` remains as a deprecated compatibility wrapper returning
+the same MAC value; its historical `bias` argument remains ignored. Neither
+helper returns scalar FLOPs.
 
 ## Transformers and attention
 
@@ -231,7 +275,7 @@ The implementation are adapted from `torchvision`. Following results can be obta
 <tr>
 <td>
 
-Model | Params(M) | MACs(G)
+Model | Params(M) | MAC-based ops(G)
 ---|---|---
 alexnet | 61.10 | 0.77
 vgg11 | 132.86 | 7.74
@@ -253,7 +297,7 @@ wide_resnet50_2 | 68.88 | 11.46
 </td>
 <td>
 
-Model | Params(M) | MACs(G)
+Model | Params(M) | MAC-based ops(G)
 ---|---|---
 resnext50_32x4d | 25.03 | 4.29
 resnext101_32x8d | 88.79 | 16.54

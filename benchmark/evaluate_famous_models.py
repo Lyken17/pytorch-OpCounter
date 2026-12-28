@@ -18,8 +18,8 @@ if __name__ == "__main__":
     parser.add_argument("models", nargs="*", help="Model names (default: all classifiers)")
     args = parser.parse_args()
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    print("Model | Params(M) | MACs(G)")
+    print("Model | Params(M) | MAC-based ops(G)")
     print("---|---|---")
     for name in args.models or models.list_models(module=models):
-        ops, params = evaluate(name, device)
-        print(f"{name} | {params / 1e6:.2f} | {ops / 1e9:.2f}")
+        macs, params = evaluate(name, device)
+        print(f"{name} | {params / 1e6:.2f} | {macs / 1e9:.2f}")

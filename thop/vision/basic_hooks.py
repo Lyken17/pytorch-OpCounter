@@ -21,26 +21,14 @@ def zero_ops(m, x, y):
 
 
 def count_convNd(m: _ConvNd, x, y: torch.Tensor):
+    """Count dense convolution MACs; bias parameters add no MACs."""
     x = x[0]
-
-    kernel_ops = torch.zeros(m.weight.size()[2:]).numel()  # Kw x Kh
-    bias_ops = 1 if m.bias is not None else 0
-
-    m.total_ops += calculate_conv2d_flops(
-        input_size = list(x.shape),
-        output_size = list(y.shape),
-        kernel_size = list(m.weight.shape),
-        groups = m.groups,
-        bias = m.bias
+    m.total_ops += calculate_conv_macs(
+        input_size=list(x.shape),
+        output_size=list(y.shape),
+        kernel_size=list(m.weight.shape),
+        groups=m.groups,
     )
-    # N x Cout x H x W x  (Cin x Kw x Kh + bias)
-    # m.total_ops += calculate_conv(
-    #     bias_ops,
-    #     torch.zeros(m.weight.size()[2:]).numel(),
-    #     y.nelement(),
-    #     m.in_channels,
-    #     m.groups,
-    # )
 
 
 def count_convNd_ver2(m: _ConvNd, x, y: torch.Tensor):
@@ -138,13 +126,8 @@ def count_upsample(m, x, y):
 
 # nn.Linear
 def count_linear(m, x, y):
-    # per output element
-    total_mul = m.in_features
-    # total_add = m.in_features - 1
-    # total_add += 1 if m.bias is not None else 0
-    num_elements = y.numel()
-
-    m.total_ops += calculate_linear(total_mul, num_elements)
+    """Count dense MACs for all output elements, excluding separate bias adds."""
+    m.total_ops += calculate_linear(m.in_features, y.numel())
 
 
 def count_multihead_attention(m, x, y):

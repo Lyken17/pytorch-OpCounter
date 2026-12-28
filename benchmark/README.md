@@ -1,33 +1,40 @@
-# MACs, FLOPs, what is the difference?
+# MAC-based estimates and scalar FLOPs
 
-`FLOPs` is abbreviation of **floating operations** which includes mul / add / div ... etc. 
+Both benchmark scripts display the first value returned by `profile` under
+**MAC-based ops(G)**. They do not display a complete scalar FLOPs count. See the
+[counting convention](../README.md#macs-flops-and-bias-additions) for dense
+products, bias additions and operator-specific estimates.
 
-`MACs` stands for  **multiply–accumulate operation** that performs `a <- a + (b x c)`.
+A multiply-accumulate (MAC) combines multiplication with accumulation. For a
+dense matrix-vector product with `m` outputs and reduction length `n`, THOP
+counts `m * n` MACs. Vectorization or parallelizing the reduction does not change
+that logical count. A separate bias addition is not another MAC, although the
+bias parameter is included in the model's parameter count.
 
-As shown in the text, one `MACs` has one `mul` and one `add`. That is why in many places `FLOPs` is nearly two times as `MACs`.
+Using two scalar FLOPs per MAC is a convention, not a universal conversion:
 
-However, the application in real world is far more complex. Let's consider a matrix multiplication example. 
-`A` is an matrix of dimension `mxn` and `B` is an vector of `nx1`. 
+- Two-per-MAC arithmetic gives `2 * m * n` FLOPs for the product estimate, plus
+  `m` additions if bias is counted separately.
+- A minimal scalar dot product uses `n` multiplications and `n - 1` reduction
+  additions per output, plus one addition if biased. This is a different
+  convention from counting an accumulation for every product.
+- Normalization contributes its documented MAC-equivalent estimate, including
+  affine operations. Other hooks retain their own estimates and coverage.
+  Multiplying the complete model total by two does not make it an exact FLOPs
+  count or account for operations absent from the profiling rules.
 
-```python
-for i in range(m):
-    for j in range(n):
-        C[i][j] += A[i][j] * B[j] # one mul-add
-```     
+For the convolution example in issue #231, THOP returns **2,160 MACs**, with
+**80 separate bias additions** excluded from that dense count. The value 2,240
+mixes MACs and additions. Under two-per-MAC arithmetic plus separate bias the
+estimate is 4,400 scalar FLOPs; a direct scalar dot-product convention gives
+4,320. State the convention when comparing numbers from other profilers.
 
-It would be `mn` `MACs` and `2mn` `FLOPs`. But such implementation is slow and parallelization is necessary to run faster
+For current classifier estimates, run:
 
-
-  ```python
-for i in range(m):
-    parallelfor j in range(n):
-        d[j] = A[i][j] * B[j] # one mul
-    C[i][j] = sum(d) # n adds
+```bash
+python -m benchmark.evaluate_famous_models resnet50 vit_b_16
 ```
 
-Then the number of `MACs` is no longer `mn` . 
-
-
-When comparing MACs /FLOPs, we want the number to be implementation-agnostic and as general as possible. Therefore in THOP, **we only consider the number of multiplications** and ignore all other operations. 
-
-PS: The FLOPs is approximated by multiplying two.
+Use `macs, params = profile(...)` in examples. The convolution calculator is
+`calculate_conv_macs`; the old `calculate_conv2d_flops` name is deprecated and
+continues returning MACs for compatibility.

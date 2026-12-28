@@ -1,3 +1,5 @@
+import warnings
+
 import pytest
 import torch
 from torch import nn
@@ -12,6 +14,48 @@ def profiler(request):
 
 def test_root_linear(profiler):
     assert profiler(nn.Linear(4, 3), (torch.ones(2, 4),)) == (24, 15)
+
+
+def test_custom_params_warn_once_for_reused_layer(profiler):
+    layer = nn.Linear(4, 4, bias=False)
+    layer.total_params = 42
+    model = nn.Sequential(layer, layer)
+
+    def custom(module, inputs, output):
+        module.total_ops += 7
+        module.total_params += 70000
+
+    with pytest.warns(UserWarning, match="Linear.*total_params") as caught:
+        result = profiler(model, (torch.ones(1, 4),), custom_ops={nn.Linear: custom})
+    assert len(caught) == 1
+    assert result == (14, 16)
+    assert layer.total_params == 42
+
+
+def test_custom_params_on_composite_module():
+    class Block(nn.Sequential):
+        pass
+
+    def custom(module, inputs, output):
+        module.total_ops += 12315
+        module.total_params = 70000
+
+    model = nn.Sequential(Block(nn.Conv2d(3, 3, 3)))
+    with pytest.warns(UserWarning, match="Block.*total_params"):
+        result = profile(
+            model, (torch.ones(1, 3, 3, 3),), custom_ops={Block: custom}, ret_layer_info=True
+        )
+    assert result == (12315, 84, {"0": (12315, 84, {})})
+
+
+def test_custom_ops_only_is_quiet(profiler):
+    def custom(module, inputs, output):
+        module.total_ops += 7
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        result = profiler(nn.Linear(4, 3), (torch.ones(1, 4),), custom_ops={nn.Linear: custom})
+    assert result == (7, 15)
 
 
 def test_shared_and_unused_parameters(profiler):

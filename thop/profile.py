@@ -1,3 +1,4 @@
+import warnings
 from collections.abc import Mapping
 from contextlib import ExitStack
 from inspect import signature
@@ -110,7 +111,7 @@ def profile(
     )
 
 
-def _counter_hook(rule, counts):
+def _counter_hook(rule, counts, ignored_params=None):
     def hook(module, inputs, kwargs, output):
         if kwargs:
             inputs = signature(module.forward).bind(*inputs, **kwargs).args
@@ -129,6 +130,12 @@ def _counter_hook(rule, counts):
         try:
             rule(module, inputs, output)
             counts[module] = module.total_ops
+            if ignored_params is not None:
+                value = module.total_params
+                if torch.is_tensor(value):
+                    value = value.any()
+                if value:
+                    ignored_params.add(type(module))
         finally:
             for name in names:
                 attrs.pop(name, None)
@@ -150,6 +157,7 @@ def _profile(
     kwargs=None,
 ):
     custom_ops = custom_ops or {}
+    ignored_params = set()
     counts = {}
     reported = set()
     states = {module: module.training for module in model.modules()}
@@ -175,7 +183,8 @@ def _profile(
                 reported.add(cls)
             if rule is not None:
                 counts[module] = torch.zeros(1, dtype=torch.float64, device="cpu")
-                handle = module.register_forward_hook(_counter_hook(rule, counts), with_kwargs=True)
+                hook = _counter_hook(rule, counts, ignored_params if cls in custom_ops else None)
+                handle = module.register_forward_hook(hook, with_kwargs=True)
                 cleanup.callback(handle.remove)
 
             if functional is not None:
@@ -195,6 +204,15 @@ def _profile(
                 model(**inputs, **kwargs)
             else:
                 model(*inputs, **kwargs)
+
+    # Warn at the caller after restoring the model, even when warnings are errors.
+    if ignored_params:
+        names = ", ".join(sorted(cls.__name__ for cls in ignored_params))
+        warnings.warn(
+            f"custom_ops for {names} set total_params, which THOP ignores. "
+            "Update total_ops only. THOP counts unique parameters from model.parameters().",
+            stacklevel=3,
+        )
 
     # A module shared across branches has already accumulated all its calls.
     visited = set()

@@ -83,6 +83,32 @@ or mapping of inputs. If both mappings supply the same name, Python raises
   `einsum` and third-party fused kernels may be missed.
 - The older `profile_origin` entry point only applies leaf module rules.
 
+## CLIP parameters and profiling devices
+
+Parameter totals cover all unique registered parameters, including embeddings,
+standalone projection matrices and the root logit-scale scalar. They do not
+depend on whether a module has an operation-counting rule or executes a child
+module's `forward`. With Chinese-CLIP 1.6.0's RN50/RBT3 configuration, THOP 0.1.3
+reports 76,989,537 parameters for the full model and 38,316,896 for its visual
+encoder, matching direct parameter summation. These counts were verified with
+random weights on CPU, CUDA FP32 and Chinese-CLIP's mixed-FP16 conversion.
+
+Operation totals from different profilers can differ even when parameter counts
+agree. For example, `Linear(768, 768, bias=False)` on input `(4, 52, 768)` performs
+`4 * 52 * 768 * 768 = 122,683,392` dense MACs, which THOP counts. In torchinfo
+1.8.0, this example reports 2,359,296 mult-adds, without the sequence-length
+factor. Compare individual operations and the counting conventions rather than
+treating whole-model estimates from different tools as interchangeable FLOPs.
+
+Profiling counters are held outside the model's registered buffers. You do not
+need to call `model.cuda()` again after profiling: counter bookkeeping preserves
+existing buffer objects, devices and values, including on exceptions. Mutations
+performed by a model's own forward are not rolled back.
+Temporary counter attributes inside custom hooks are compatibility values, not
+model buffers, and may remain on CPU. Repeated profiling after replacing layers
+works with the new shapes; place replacement layers on the intended device as
+you would before an ordinary forward pass.
+
 ## Normalization counting convention
 
 `profile` and `profile_origin` run the model in evaluation mode and restore its
@@ -138,6 +164,9 @@ TorchVision and Transformers are optional for the core package. The CPU tests
 use randomly initialized models and require no network access after installation.
 To benchmark selected classifiers, run
 `python -m benchmark.evaluate_famous_models resnet50 vit_b_16`.
+`tests/test_profile_devices.py` checks buffer registration during forward,
+cleanup after errors and repeated profiling after changing layer widths. Its
+CUDA FP32/FP16 cases run when CUDA is available and skip on CPU-only machines.
 
 ## Historical model results
 

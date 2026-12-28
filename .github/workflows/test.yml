@@ -9,6 +9,16 @@ permissions:
   contents: read
 
 jobs:
+  distributions:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15"
+      - run: python -m pip install build twine
+      - run: bash build.sh --build-only
+
   test:
     name: Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest

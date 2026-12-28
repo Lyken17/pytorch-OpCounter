@@ -19,7 +19,7 @@ requirements = [
 # import subprocess
 # commit_hash = subprocess.check_output("git rev-parse HEAD", shell=True).decode('UTF-8').rstrip()
 # VERSION += "_" + str(int(commit_hash, 16))[:8]
-VERSION += ".post" + datetime.datetime.now().strftime("%Y%m%d%H%M")[2:]
+VERSION += ".post" + os.environ.get("THOP_BUILD_TIMESTAMP", datetime.datetime.now().strftime("%y%m%d%H%M"))
 print(VERSION)
 
 setup(

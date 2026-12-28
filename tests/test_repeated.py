@@ -1,0 +1,178 @@
+import pytest
+import torch
+from torch import nn
+
+from thop import profile
+from thop.repeated import representative_blocks
+
+
+class Block(nn.Module):
+    def __init__(self, layer_idx, calls):
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.calls = calls
+        self.full_attention = layer_idx % 4 == 3
+        self.proj = nn.Linear(4, 4, bias=False)
+
+    def forward(self, hidden_states, position_embeddings, use_cache=False, return_tuple=False):
+        self.calls.append(self.layer_idx)
+        x = self.proj(hidden_states)
+        if self.full_attention:
+            x = (x @ x.mT) @ x
+        return (x,) if return_tuple else x
+
+
+class Decoder(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.calls = []
+        self.model = nn.Module()
+        self.model.layers = nn.ModuleList(Block(i, self.calls) for i in range(8))
+        self.head = nn.Linear(4, 4, bias=False)
+        self.head.weight = self.model.layers[1].proj.weight
+
+    def forward(self, x, *, keyword=False, truncate=False, fail=False, **kwargs):
+        positions = (x, x)
+        for i, layer in enumerate(self.model.layers):
+            if keyword:
+                x = layer(hidden_states=x, position_embeddings=positions, **kwargs)
+            else:
+                x = layer(x, position_embeddings=positions, **kwargs)
+            if truncate and i == 0:
+                x = x[:, :-1]
+            if fail and i == 1:
+                raise RuntimeError("interrupted forward")
+        return self.head(x)
+
+
+@pytest.mark.parametrize("backend", ["ModuleHook", "TorchDispatchMode"])
+@pytest.mark.parametrize("details", [False, True])
+def test_hybrid_stack(backend, details):
+    model = Decoder()
+    inputs = {"x": torch.ones(2, 3, 4), "keyword": details, "use_cache": False}
+    options = {"backend": backend, "verbose": False, "ret_layer_info": details}
+    full = profile(model, inputs, **options)
+    assert model.calls == list(range(8))
+    # Nine projections (head tied to a skipped block) and two attention pairs.
+    assert full[:2] == (9 * 96 + 2 * 144, 8 * 16)
+
+    model.calls.clear()
+    fast = profile(model, inputs, repeat_blocks="model.layers", **options)
+    assert model.calls == [0, 3]
+    assert fast == full
+
+
+@pytest.mark.parametrize("backend", ["ModuleHook", "TorchDispatchMode"])
+def test_selective_allocation(backend):
+    inputs = (torch.ones(2, 3, 4),)
+    options = {"backend": backend, "verbose": False, "ret_layer_info": True}
+    baseline = Decoder()
+    baseline.head = nn.Linear(4, 4, bias=False)
+    full = profile(baseline, inputs, **options)
+
+    with torch.device("meta"):
+        model = Decoder()
+        model.head = nn.Linear(4, 4, bias=False)
+    with representative_blocks(model, "model.layers"):
+        model.to_empty(device="cpu")
+        for p in model.parameters():
+            nn.init.ones_(p)
+    for i, block in enumerate(model.model.layers):
+        assert block.proj.weight.is_meta == (i not in (0, 3))
+
+    assert profile(model, inputs, repeat_blocks="model.layers", **options) == full
+    assert model.calls == [0, 3]
+
+
+def test_reject_unsafe_substitutions():
+    model = Decoder()
+    inputs = (torch.ones(2, 3, 4),)
+    with pytest.raises(ValueError, match="untied"), representative_blocks(model, "model.layers"):
+        pytest.fail("to_empty would break weight sharing")
+    with pytest.raises(ValueError, match="custom rule"):
+        profile(model, inputs, repeat_blocks="model.layers", custom_ops={Decoder: lambda *args: None})
+    with pytest.raises(TypeError, match="ModuleList"):
+        profile(model, inputs, repeat_blocks="head")
+    model.model.layers[1] = model.model.layers[0]
+    with pytest.raises(ValueError, match="share modules"):
+        profile(model, inputs, repeat_blocks="model.layers")
+
+
+@pytest.mark.parametrize("indices", [(0, 1), (0, 1, 1), (1, 0, 2)])
+def test_incomplete_or_reused_stack(indices):
+    class Stack(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList(nn.Linear(4, 4) for _ in range(3))
+
+        def forward(self, x):
+            for i in indices:
+                x = self.layers[i](x)
+            return x
+
+    model = Stack()
+    with pytest.raises(ValueError, match="once"):
+        profile(model, (torch.ones(2, 4),), repeat_blocks="layers")
+    assert all(isinstance(m, nn.Linear) for m in model.layers)
+
+
+def test_distinguish_parameter_and_buffer_metadata():
+    model = Decoder()
+    for i, layer in enumerate(model.model.layers):
+        layer.register_parameter("scale", nn.Parameter(torch.ones(2 if i == 1 else 1)))
+        layer.register_buffer("mask", torch.ones(1, dtype=torch.bool if i == 2 else torch.float))
+        layer.window = (2, 2) if i == 5 else (1, 1)
+    profile(model, (torch.ones(2, 3, 4),), repeat_blocks="model.layers")
+    assert model.calls == [0, 1, 2, 3, 5]
+
+
+@pytest.mark.parametrize(
+    "kwargs, error",
+    [
+        ({"fail": True}, RuntimeError),
+        ({"truncate": True}, ValueError),
+        ({"use_cache": True}, ValueError),
+        ({"return_tuple": True}, ValueError),
+    ],
+)
+def test_stack_restored_on_error(kwargs, error):
+    model = Decoder()
+    model.model.layers[1].eval()
+    modules = [(m, m.training) for m in model.modules()]
+    inputs = (torch.ones(2, 3, 4),)
+    with pytest.raises(error):
+        profile(model, inputs, repeat_blocks="model.layers", kwargs=kwargs)
+
+    assert [(m, m.training) for m in model.modules()] == modules
+    assert all(not m._forward_hooks and not m._forward_pre_hooks for m, _ in modules)
+    model.calls.clear()
+    profile(model, inputs)
+    assert model.calls == list(range(8))
+
+
+@pytest.mark.parametrize("backend", ["ModuleHook", "TorchDispatchMode"])
+def test_qwen_hybrid_decoder(backend):
+    qwen = pytest.importorskip("transformers.models.qwen3_5")
+    config = qwen.Qwen3_5TextConfig(
+        vocab_size=32,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=8,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        linear_num_key_heads=1,
+        linear_num_value_heads=2,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        layer_types=(["linear_attention"] * 3 + ["full_attention"]) * 2,
+        use_cache=False,
+    )
+    model = qwen.Qwen3_5TextModel(config)
+    inputs = {"input_ids": torch.ones(1, 8, dtype=torch.long)}
+    options = {"backend": backend, "verbose": False, "ret_layer_info": True}
+    full = profile(model, inputs, **options)
+    for i, layer in enumerate(model.layers):
+        if i not in (0, 3):
+            layer.to("meta")
+    assert profile(model, inputs, repeat_blocks="layers", **options) == full

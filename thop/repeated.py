@@ -1,0 +1,159 @@
+"""Opt-in extrapolation for fixed-shape, stateless decoder stacks."""
+
+from collections import Counter
+from contextlib import ExitStack, contextmanager
+from inspect import signature
+
+import torch
+from torch import nn
+
+_SCALARS = (bool, int, float, str, type(None))
+
+
+def _settings(module):
+    for key, value in vars(module).items():
+        # layer_idx typically selects a cache slot. Caching must be disabled.
+        if key.startswith("_") or key in ("training", "layer_idx"):
+            continue
+        if isinstance(value, _SCALARS):
+            yield key, type(value), value
+        elif isinstance(value, tuple) and all(isinstance(v, _SCALARS) for v in value):
+            yield key, tuple, tuple((type(v), v) for v in value)
+
+
+def _structure(block):
+    def tensors(named):
+        # Device may differ because skipped weights can stay on meta.
+        return tuple((name, t.shape, t.dtype) for name, t in named)
+
+    return (
+        tuple(
+            (name, type(m), m.extra_repr(), tuple(_settings(m)))
+            for name, m in block.named_modules()
+        ),
+        tensors(block.named_parameters()),
+        tensors(block.named_buffers()),
+    )
+
+
+def _groups(model, path):
+    if not isinstance(path, str):
+        raise TypeError("repeat_blocks must be the path to a ModuleList")
+    blocks = model.get_submodule(path)
+    if not isinstance(blocks, nn.ModuleList):
+        raise TypeError(f"{path!r} must point to a ModuleList")
+
+    occurrences = Counter(m for _, m in model.named_modules(remove_duplicate=False))
+    first = {}
+    repeats = {}
+    for i, block in enumerate(blocks):
+        for module in block.modules():
+            if occurrences[module] > 1:
+                raise ValueError("Repeated blocks must not share modules. Tied parameters are OK.")
+            if module._forward_hooks or module._forward_pre_hooks or "forward" in vars(module):
+                raise ValueError("Repeated blocks must not have hooks or instance forward overrides")
+        index = first.setdefault(_structure(block), i)
+        if i != index:
+            repeats[i] = index
+    return blocks, repeats
+
+
+@contextmanager
+def representative_blocks(model, path):
+    """Hide duplicate blocks while allocating an untied model built on meta.
+
+    Initialize the visible modules inside the context. The skipped blocks are
+    restored on exit. Pass the same path to profile(repeat_blocks=...).
+    """
+    blocks, repeats = _groups(model, path)
+    # to_empty can silently break aliases, including across the hidden blocks.
+    params = [id(p) for _, p in model.named_parameters(remove_duplicate=False)]
+    if len(set(params)) != len(params):
+        raise ValueError("Selective allocation requires untied parameters")
+    with ExitStack() as cleanup:
+        for i in repeats:
+            cleanup.callback(blocks.__setitem__, i, blocks[i])
+            blocks[i] = nn.Identity()
+        yield
+
+
+def _metadata(value):
+    if isinstance(value, torch.Tensor):
+        return value.shape, value.dtype, value.device
+    if isinstance(value, (list, tuple)):
+        return type(value), tuple(map(_metadata, value))
+    if isinstance(value, dict):
+        return {k: _metadata(v) for k, v in value.items()}
+    if isinstance(value, _SCALARS):
+        return type(value), value
+    raise ValueError(f"Unsupported repeated block input {type(value).__name__}. Disable caching.")
+
+
+def _inputs(args, kwargs):
+    hidden = args[0] if args else kwargs.get("hidden_states")
+    if not isinstance(hidden, torch.Tensor):
+        raise TypeError("Expected a hidden-state tensor as the first argument or hidden_states")
+    return hidden, _metadata((args, kwargs))
+
+
+class _Skip(nn.Module):
+    def __init__(self, observed, representative):
+        super().__init__()
+        self.observed = observed
+        self.index = representative
+        self.called = False
+
+    def forward(self, *args, **kwargs):
+        hidden, inputs = _inputs(args, kwargs)
+        if self.called or self.observed.get(self.index) != inputs:
+            raise ValueError("Repeated blocks must run once in order with matching inputs")
+        self.called = True
+        return hidden
+
+
+@contextmanager
+def _skip_repeats(model, path, custom_ops):
+    """Keep list indices intact so each representative gets its own mask."""
+    blocks, repeats = _groups(model, path)
+    if custom_ops and repeats:
+        for name, module in model.named_modules():
+            ancestor = not name or path == name or path.startswith(name + ".")
+            if ancestor and type(module) in custom_ops:
+                raise ValueError("A custom rule above repeated blocks would see a partial model")
+
+    observed = {}
+
+    def record(index):
+        def hook(module, args, kwargs):
+            if index in observed:
+                raise ValueError("Each representative block must run once")
+            # Detect positional and default cache arguments before the first
+            # block can mutate them. Also check keys accepted via **kwargs.
+            bound = signature(module.forward).bind(*args, **kwargs)
+            bound.apply_defaults()
+            options = {**bound.arguments, **kwargs}
+            if options.get("use_cache") or any(
+                options.get(key) is not None for key in ("cache", "past_key_value", "past_key_values")
+            ):
+                raise ValueError("Repeated blocks require use_cache=False and no cache")
+            _, observed[index] = _inputs(args, kwargs)
+
+        return hook
+
+    def check_output(module, args, kwargs, output):
+        hidden = args[0] if args else kwargs["hidden_states"]
+        if not isinstance(output, torch.Tensor) or _metadata(output) != _metadata(hidden):
+            raise ValueError("Repeated blocks must return one shape-preserving tensor")
+
+    with ExitStack() as cleanup:
+        for index in set(repeats.values()):
+            block = blocks[index]
+            cleanup.callback(block.register_forward_pre_hook(record(index), with_kwargs=True).remove)
+            cleanup.callback(block.register_forward_hook(check_output, with_kwargs=True).remove)
+        for i, index in repeats.items():
+            cleanup.callback(blocks.__setitem__, i, blocks[i])
+            blocks[i] = _Skip(observed, index)
+        # named_children() uses strings for ModuleList indices.
+        yield blocks, {str(i): str(index) for i, index in repeats.items()}
+        if any(not blocks[i].called for i in repeats):
+            raise ValueError("Each repeated block must run once")

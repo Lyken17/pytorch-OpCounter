@@ -49,7 +49,7 @@ OR
     
 ## Choosing a profiling backend
 
-`profile` runs one evaluation forward pass. Both backends return a MAC-based
+By default, `profile` runs one evaluation forward pass. Both backends return a MAC-based
 operation estimate and a unique parameter count. Pass `ret_layer_info=True`
 to also get the layer tree.
 
@@ -180,6 +180,45 @@ or mapping of inputs. If both mappings supply the same name, Python raises
   attention softmax, masking and scaling. Other functional operations such as
   `einsum` and third-party fused kernels may be missed.
 - The older `profile_origin` entry point only applies leaf module rules.
+
+### Profiling repeated decoder blocks (experimental)
+
+For a fixed-shape decoder, pass the path of its `nn.ModuleList` to either
+backend. This example assumes a Qwen3.8-27B model and text token IDs on
+the same device.
+
+```python
+macs, params = profile(
+    model,
+    {"input_ids": tokens, "attention_mask": torch.ones_like(tokens), "use_cache": False},
+    repeat_blocks="model.language_model.layers",
+    backend="TorchDispatchMode",
+    verbose=False,
+)
+```
+
+THOP compares the module trees, public scalar and tuple settings, and shapes
+and dtypes of parameters and buffers. It runs the first block of each group
+and checks the inputs at the remaining positions. For
+[Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/config.json),
+the decoder cost is `48 × block[0] + 16 × block[3]`. The embedding, final norm
+and output projection run normally. `ret_layer_info=True` reports every original
+layer. Parameter counts include the entire model and preserve weight sharing.
+
+Use this estimate only when the work depends on shapes and fixed settings.
+Each repeated block must run once, take a hidden-state tensor first or as
+`hidden_states=`, and return a single tensor of the same shape, dtype and device.
+Skipped blocks pass their inputs through, so activations change. Structural
+checks cannot detect every branch, including routing based on tensor values,
+private configuration or `layer_idx`. Use the default full pass for those models,
+KV caching or stateful execution. Do not run the model concurrently while THOP
+temporarily substitutes blocks.
+
+Skipping execution saves time. To also save weight memory, build an untied
+model on `meta` and initialize only the visible modules inside
+`thop.repeated.representative_blocks(model, path)`. The remaining weights stay
+on `meta`. See the [Qwen benchmark](benchmark/README.md#repeated-decoder-blocks)
+for the low-memory example and full-pass comparison.
 
 ## CLIP parameters and profiling devices
 

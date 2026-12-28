@@ -38,3 +38,42 @@ python -m benchmark.evaluate_famous_models resnet50 vit_b_16
 Use `macs, params = profile(...)` in examples. The convolution calculator is
 `calculate_conv_macs`; the old `calculate_conv2d_flops` name is deprecated and
 continues returning MACs for compatibility.
+
+## Repeated decoder blocks
+
+Run the [Qwen3.8-27B benchmark](repeated_qwen.py) from the repository root
+with Transformers and a CUDA build of PyTorch. The first command needs room
+for the full model. The second runs only the low-memory case.
+
+```bash
+python -m benchmark.repeated_qwen --runs 21
+python -m benchmark.repeated_qwen --selective-only
+```
+
+The script downloads only the [configuration](https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/config.json).
+Use `--config /path/to/directory` with a local `config.json` to run offline.
+It initializes BF16 weights, profiles one text sequence of 128 tokens with
+SDPA and caching disabled, and counts all 27,356,728,560 parameters including
+the vision encoder. On a full run it checks both optimized profiles against
+the baseline for each backend, down to the individual layer entries.
+
+| Backend | Full forward | Skip 62 blocks | Skip and allocate selectively | MAC-based ops in all three runs |
+| --- | ---: | ---: | ---: | ---: |
+| ModuleHook | 136.89 ms | 18.15 ms | 17.15 ms | 3,304,574,681,088 |
+| TorchDispatchMode | 165.70 ms | 16.58 ms | 16.68 ms | 3,304,832,237,568 |
+| Peak allocated CUDA memory | 51.061 GiB | 51.061 GiB | 7.107 GiB | |
+
+Times are medians of 21 CUDA-synchronized `profile` calls after a warmup,
+excluding model construction. Peak memory uses `torch.cuda.max_memory_allocated`
+and includes the resident weights. This run used an RTX PRO 6000 Blackwell
+Server Edition, PyTorch 2.16.0+cu132, Transformers 5.27.1 and the PyTorch
+fallbacks for causal convolution and gated delta attention. Dispatch also
+counts the functional depthwise convolution in each linear-attention layer,
+which explains the difference of `48 × 10,240 × 131 × 4 = 257,556,480` ops.
+
+During selective allocation, `representative_blocks` temporarily replaces
+duplicates with parameterless modules, so `to_empty` allocates only decoder
+blocks 0 and 3 plus all modules outside the stack. The example uses Qwen's
+weight initializer. Other architectures need their own initialization,
+including buffers. This helper rejects tied weights because `to_empty` can
+break sharing. The resulting partial model is for profiling only.

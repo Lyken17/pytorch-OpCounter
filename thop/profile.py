@@ -1,6 +1,8 @@
 import warnings
+from collections import Counter
 from collections.abc import Mapping
 from contextlib import ExitStack
+from copy import deepcopy
 from inspect import signature
 
 import torch
@@ -100,6 +102,7 @@ def profile(
     count_functional=True,
     kwargs=None,
     backend="ModuleHook",
+    repeat_blocks=None,
 ):
     """Return a MAC-based operation estimate and unique parameter count.
 
@@ -110,6 +113,10 @@ def profile(
     ModuleHook uses module rules and optional functional counting.
     TorchDispatchMode attributes executed operators to the innermost module.
     A custom module rule owns its whole subtree in either backend.
+
+    Pass repeat_blocks as the path to a ModuleList of stateless, fixed-shape
+    decoder blocks to estimate identical blocks from one call per structure.
+    Only use this when tensor values and layer indices cannot change the cost.
     """
     if backend not in ("ModuleHook", "TorchDispatchMode"):
         raise ValueError(f"Unknown backend {backend!r}. Choose 'ModuleHook' or 'TorchDispatchMode'.")
@@ -125,6 +132,7 @@ def profile(
         count_functional=count_functional,
         kwargs=kwargs,
         backend=backend,
+        repeat_blocks=repeat_blocks,
     )
 
 
@@ -173,21 +181,28 @@ def _profile(
     count_functional=False,
     kwargs=None,
     backend="ModuleHook",
+    repeat_blocks=None,
 ):
     custom_ops = custom_ops or {}
     ignored_params = set()
     counts = {}
     reported = set()
-    states = {module: module.training for module in model.modules()}
-
     dispatch = backend == "TorchDispatchMode"
-    if dispatch:
-        from .dispatch import DispatchCounter
-
-        counter = DispatchCounter(model if ret_layer_info else None, counts, verbose, report_missing)
-    else:
-        counter = FunctionalCounter(counts) if count_functional else None
     with ExitStack() as cleanup:
+        blocks, repeats = None, {}
+        if repeat_blocks is not None:
+            from .repeated import _skip_repeats
+
+            blocks, repeats = cleanup.enter_context(_skip_repeats(model, repeat_blocks, custom_ops))
+
+        if dispatch:
+            from .dispatch import DispatchCounter
+
+            track_paths = ret_layer_info or bool(repeats)
+            counter = DispatchCounter(model if track_paths else None, counts, verbose, report_missing)
+        else:
+            counter = FunctionalCounter(counts) if count_functional else None
+        states = {module: module.training for module in model.modules()}
         for module, training in states.items():
             cleanup.callback(setattr, module, "training", training)
         model.eval()
@@ -244,6 +259,7 @@ def _profile(
 
     # Module hooks accumulate by instance. Dispatch tracks the actual call path.
     visited = set()
+    copies = Counter(repeats.values())
 
     def collect(module, path=""):
         if dispatch:
@@ -261,18 +277,24 @@ def _profile(
         ):
             return ops, layers
         for name, child in module.named_children():
+            if module is blocks and name in repeats:
+                if ret_layer_info:
+                    layers[name] = deepcopy(layers[repeats[name]])
+                continue
             child_ops, children = collect(child, f"{path}.{name}" if path else name)
             # A child can also run directly, outside its parent's override.
             if dispatch and module in counts and not child_ops:
                 continue
-            ops += child_ops
+            # Scale only the block cost. The layer tree keeps per-call values
+            # and parameters come from the restored model, including ties.
+            ops += child_ops * (1 + copies[name]) if module is blocks else child_ops
             if ret_layer_info:
                 params = sum(p.numel() for p in child.parameters())
                 layers[name] = (child_ops, params, children)
         return ops, layers
 
     params = sum(p.numel() for p in model.parameters())
-    if dispatch and not ret_layer_info:
+    if dispatch and not ret_layer_info and not repeats:
         return sum(counter.macs.values()), params
     ops, layers = collect(model)
     if ret_layer_info:

@@ -50,3 +50,19 @@ class TestUtils:
             flops, params = profile(net, inputs=(data, ))
             print(flops, params)
             assert flops == n * out_c * oh * ow // g * in_c * kh * kw , f"{flops} v.s. {n * out_c * oh * ow // g * in_c * kh * kw}"
+
+@pytest.mark.parametrize(
+    "layer,shape",
+    [
+        (nn.Conv1d(4, 6, 3, stride=2), (4, 15)),
+        (nn.Conv2d(3, 12, 5, padding=1, stride=2, groups=3), (3, 32, 48)),
+        (nn.Conv3d(4, 8, 3, groups=2), (4, 6, 8, 10)),
+        (nn.ConvTranspose2d(4, 8, 3, stride=2, groups=2), (4, 16, 24)),
+    ],
+)
+def test_unbatched_conv(layer, shape):
+    x = torch.ones(shape)
+    single = profile(layer, inputs=(x,), verbose=False)
+    batched = profile(layer, inputs=(x.unsqueeze(0),), verbose=False)
+    assert single == batched
+    assert single[0] > 0

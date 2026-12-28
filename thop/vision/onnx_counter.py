@@ -303,8 +303,8 @@ def onnx_counter_maxpool(diction, node):
 def onnx_counter_globalaveragepool(diction, node):
     macs = calculate_zero_ops()
     output_name = node.output[0]
-    input_size = diction[node.input[0]]
-    output_size = input_size
+    output_size = np.copy(diction[node.input[0]])
+    output_size[2:] = 1
     return macs, output_size, output_name
 
 

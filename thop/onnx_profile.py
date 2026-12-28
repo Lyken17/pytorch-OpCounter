@@ -58,18 +58,20 @@ class OnnxProfile:
             fn = onnx_operators[node.op_type]
             return fn(diction, node)
 
-    def calculate_macs(self, model: onnx.ModelProto) -> torch.DoubleTensor:
-        macs = 0
-        name2dims = {}
-        weight = model.graph.initializer
-        nodes = model.graph.node
-        input = model.graph.input
-        output = model.graph.output
-        name2dims = self.create_dict(weight, input, output)
-        macs = 0
-        for n in nodes:
-            macs_adding, out_size, outname = self.nodes_counter(name2dims, n)
+    def calculate_macs(self, model: onnx.ModelProto) -> np.ndarray:
+        graph = model.graph
+        name2dims = self.create_dict(graph.initializer, graph.input, graph.output)
+        # An unsupported producer may still have a known output shape.
+        for value in graph.value_info:
+            tensor = value.type.tensor_type
+            if tensor.HasField("shape") and all(d.HasField("dim_value") for d in tensor.shape.dim):
+                name2dims[value.name] = np.array([d.dim_value for d in tensor.shape.dim])
 
-            name2dims[outname] = out_size
+        macs = 0
+        for n in graph.node:
+            macs_adding, out_size, outname = self.nodes_counter(name2dims, n)
+            if outname is not None and out_size is not None:
+                name2dims[outname] = out_size
             macs += macs_adding
-        return np.array(macs[0])
+        # Counters return either scalars or one-element tensors.
+        return np.asarray(macs).reshape(())

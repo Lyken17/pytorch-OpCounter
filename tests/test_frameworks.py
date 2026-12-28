@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from thop import profile
+from thop import profile, profile_origin
 
 
 def check_model(model, inputs, expected):
@@ -104,3 +104,38 @@ def test_llama_grouped_query_attention():
         {"input_ids": torch.ones(1, 8, dtype=torch.long)},
         projections + attention + mlp + head,
     )
+
+
+@pytest.mark.parametrize("profiler", [profile, profile_origin])
+@pytest.mark.parametrize("backend", ["eager", "sdpa"])
+def test_clip_parameter_totals(profiler, backend):
+    hf = pytest.importorskip("transformers")
+    model = hf.CLIPModel(hf.CLIPConfig(
+        text_config={
+            "vocab_size": 32, "hidden_size": 8, "intermediate_size": 16,
+            "num_hidden_layers": 1, "num_attention_heads": 2,
+            "max_position_embeddings": 4, "bos_token_id": 1,
+            "eos_token_id": 2, "pad_token_id": 0,
+        },
+        vision_config={
+            "hidden_size": 8, "intermediate_size": 16,
+            "num_hidden_layers": 1, "num_attention_heads": 2,
+            "image_size": 16, "patch_size": 8,
+        },
+        projection_dim=4, attn_implementation=backend,
+    )).eval()
+    inputs = {
+        "input_ids": torch.tensor([[1, 7, 2, 0], [1, 8, 2, 0]]),
+        "pixel_values": torch.ones(2, 3, 16, 16),
+    }
+    keys = list(model.state_dict())
+    first = profiler(model, inputs, verbose=False)
+    assert profiler(model, inputs, verbose=False) == first
+    # Vision: 1,584 embedding + 600 encoder + 32 pre/post norm parameters.
+    # Text: 288 embedding + 600 encoder + 16 final norm parameters.
+    # Two 8x4 projections and the root logit-scale scalar complete the model.
+    assert first[1] == 2_216 + 904 + 2 * 32 + 1 == 3_185
+    assert profiler(model.vision_model, {"pixel_values": inputs["pixel_values"]}, verbose=False)[1] == 2_216
+    assert profiler(model.text_model, {"input_ids": inputs["input_ids"]}, verbose=False)[1] == 904
+    assert list(model.state_dict()) == keys
+    assert not any("total_ops" in m._buffers or "total_params" in m._buffers for m in model.modules())

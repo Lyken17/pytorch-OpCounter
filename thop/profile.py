@@ -25,8 +25,10 @@ from .vision.basic_hooks import (
     count_normalization,
     count_prelu,
     count_relu,
+    count_rms_norm,
     count_softmax,
     count_upsample,
+    is_rms_norm,
     zero_ops,
 )
 
@@ -194,7 +196,9 @@ def _profile(
             if leaves_only and next(module.children(), None) is not None:
                 continue
             cls = type(module)
-            rule = custom_ops.get(cls, None if dispatch else register_hooks.get(cls))
+            rule = custom_ops.get(cls)
+            if not dispatch and cls not in custom_ops:
+                rule = count_rms_norm if is_rms_norm(module) else register_hooks.get(cls)
             if cls not in reported and (not dispatch or rule is not None):
                 if rule is not None and (verbose or report_missing):
                     action = "Customize" if cls in custom_ops else "Register"

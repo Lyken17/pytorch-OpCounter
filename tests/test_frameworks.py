@@ -100,11 +100,32 @@ def test_llama_grouped_query_attention():
     attention = 2 * 8 * 8 * 16
     mlp = 3 * 8 * 16 * 32
     head = 8 * 16 * 64
+    # Two RMSNorms in the decoder layer and one before the LM head.
+    norms = 3 * (2 * 8 * 16 + 8)
     check_model(
         model,
         {"input_ids": torch.ones(1, 8, dtype=torch.long)},
-        projections + attention + mlp + head,
+        projections + attention + mlp + head + norms,
     )
+
+
+@pytest.mark.parametrize("backend", ["ModuleHook", "TorchDispatchMode"])
+def test_llama_rms_norm_attribution_and_override(backend):
+    llama = pytest.importorskip("transformers.models.llama.modeling_llama")
+    norm = llama.LlamaRMSNorm(4)
+    x = torch.ones(2, 3, 4)
+    # Six rows, each with 4 squares, 4 mean operations, epsilon and rsqrt,
+    # 4 normalization multiplies and 4 learned weight multiplies.
+    assert profile(norm, {"hidden_states": x}, backend=backend) == (54, 4)
+    model = torch.nn.Sequential(norm, norm)
+    assert profile(model, (x,), backend=backend, ret_layer_info=True) == (
+        108, 4, {"0": (108, 4, {})}
+    )
+
+    def custom(module, inputs, output):
+        module.total_ops += 7
+
+    assert profile(model, (x,), backend=backend, custom_ops={type(norm): custom}) == (14, 4)
 
 
 @pytest.mark.parametrize("profiler", [profile, profile_origin])

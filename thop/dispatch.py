@@ -1,13 +1,15 @@
 """Forward MAC rules for operators observed by TorchDispatchMode."""
 
 from collections import defaultdict
+from math import prod
 
 import torch
 from torch import nn
 from torch.utils._python_dispatch import TorchDispatchMode
 
 from .utils import prRed
-from .vision.calc_func import calculate_conv_macs, normalization_macs
+from .vision.basic_hooks import is_rms_norm
+from .vision.calc_func import calculate_conv_macs, normalization_macs, rms_norm_macs
 
 
 MAC_RULES = {}
@@ -70,6 +72,13 @@ def _group_norm(args, out, module):
     return normalization_macs(args[0].numel(), args[1], args[2], True, out[1].numel())
 
 
+@_register("rms_norm", "_fused_rms_norm")
+def _rms_norm(args, out, module):
+    x, normalized_shape = args[:2]
+    weight = args[2] if len(args) > 2 else None
+    return rms_norm_macs(x.numel(), weight, prod(x.shape[:-len(normalized_shape)]))
+
+
 @_register("avg_pool2d", "avg_pool3d", "_prelu_kernel")
 def _per_output(args, out, module):
     return out.numel()
@@ -82,8 +91,11 @@ def _adaptive_pool(args, out, module):
 
 @_register("mean")
 def _mean(args, out, module):
-    # PyTorch lowers global average pooling to mean. Other reductions, e.g.
-    # the mean square in RMSNorm, do not carry THOP's pooling cost.
+    # Decomposed RMSNorm emits a mean of squares instead of a fused op.
+    # Charge the whole rule once here, with one output per reduction group.
+    if is_rms_norm(module):
+        return rms_norm_macs(args[0].numel(), module.weight, out.numel())
+    # PyTorch also lowers global average pooling to mean.
     if isinstance(module, (nn.AdaptiveAvgPool1d, nn.AdaptiveAvgPool2d, nn.AdaptiveAvgPool3d)):
         return _adaptive_pool(args, out, module)
     return 0

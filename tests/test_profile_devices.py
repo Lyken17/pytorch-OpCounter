@@ -17,6 +17,14 @@ def placement(request):
     return {"device": device, "dtype": dtype}
 
 
+@pytest.mark.skipif(not hasattr(nn, "RMSNorm"), reason="Requires torch.nn.RMSNorm")
+def test_rms_norm_on_device(profiler, placement):
+    # CUDA can fuse this while CPU can decompose it into a mean and pointwise ops.
+    model = nn.RMSNorm(128, **placement)
+    x = torch.ones(2, 3, 128, **placement)
+    assert profiler(model, (x,), verbose=False) == (6 * (2 * 128 + 1), 128)
+
+
 def snapshot(model):
     return {
         "buffers": {name: (b, b.clone()) for name, b in model.named_buffers()},

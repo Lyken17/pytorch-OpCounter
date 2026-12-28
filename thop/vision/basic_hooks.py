@@ -67,6 +67,23 @@ def count_normalization(m, x, y):
     m.total_ops += normalization_macs(numel, m.weight, m.bias, input_stats, groups)
 
 
+def is_rms_norm(module):
+    # Transformers is optional, and older supported PyTorch versions lack RMSNorm.
+    cls = type(module)
+    return cls is getattr(nn, "RMSNorm", None) or (
+        cls.__name__ == "LlamaRMSNorm"
+        and cls.__module__ == "transformers.models.llama.modeling_llama"
+    )
+
+
+def count_rms_norm(m, x, y):
+    # Llama normalizes the last dimension. nn.RMSNorm can reduce several.
+    x = x[0]
+    normalized_shape = getattr(m, "normalized_shape", x.shape[-1:])
+    groups = prod(x.shape[:-len(normalized_shape)])
+    m.total_ops += rms_norm_macs(x.numel(), m.weight, groups)
+
+
 def count_prelu(m, x, y):
     x = x[0]
 

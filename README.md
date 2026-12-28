@@ -82,8 +82,7 @@ operators. A fused attention rule includes the two dense products. If PyTorch
 decomposes attention, the matrix multiplication rules count them instead.
 Transposed convolutions use the input spatial size in dispatch mode. The
 module rule uses the output spatial size. Unregistered operators contribute
-zero. For example, both backends omit the elementwise arithmetic and reduction
-in a decomposed RMSNorm. Counts can vary with the kernels PyTorch selects.
+zero. Counts can vary with the kernels PyTorch selects.
 
 Run `python -m benchmark.compare_backends` (optionally `--device cuda`) to
 compare totals and print any differences in each module's own MACs. The
@@ -97,7 +96,11 @@ the two backends agreed on CPU and CUDA.
 | ResNet-50 | 4,111,514,624 | 4,111,514,624 | 25,557,032 |
 | ViT-B/16 | 17,577,071,549 | 17,577,071,549 | 86,567,656 |
 | BERT-base | 11,182,820,480 | 11,182,820,480 | 109,482,240 |
-| Llama-7B | 850,000,871,424 | 850,000,871,424 | 6,738,415,616 |
+| Llama-7B | 850,069,037,184 | 850,069,037,184 | 6,738,415,616 |
+
+Llama-7B runs two RMSNorms per decoder layer and one final RMSNorm. With
+32 layers, 128 tokens and hidden size 4,096, the 65 calls contribute
+`65 * 128 * (2 * 4096 + 1) = 68,165,760` MAC-equivalents.
 
 ## MACs, FLOPs and bias additions
 
@@ -224,7 +227,8 @@ definitions. The arithmetic estimates below are THOP's reporting convention.
 | Statistics used during profiling | Logical FLOPs | Reported MAC-equivalents |
 | --- | --- | --- |
 | Stored running statistics | `(2 + A) * N` | `(2 + A) * N / 2` |
-| Statistics computed from the input | `(5 + A) * N + 2 * G` | `(5 + A) * N / 2 + G` |
+| Mean and variance computed from the input | `(5 + A) * N + 2 * G` | `(5 + A) * N / 2 + G` |
+| RMSNorm with optional weight (`A` = 0 or 1) | `(3 + A) * N + 2 * G` | `(3 + A) * N / 2 + G` |
 
 - BatchNorm and SyncBatchNorm use running statistics when available, otherwise
   input statistics with one group per channel. Running statistics treat the
@@ -239,6 +243,12 @@ definitions. The arithmetic estimates below are THOP's reporting convention.
 - InstanceNorm uses one group per sample and channel (also for unbatched inputs).
   Its default `track_running_stats=False` computes input statistics in eval mode;
   enabling running statistics uses the first row of the table during profiling.
+- Both backends support `torch.nn.RMSNorm` and Transformers' `LlamaRMSNorm`.
+  Each normalized block forms one group. Llama uses one group per token.
+  Squaring, computing the mean and normalizing each cost `N` FLOPs. Adding
+  epsilon and taking the reciprocal square root cost `2G` FLOPs. A learned
+  weight adds `N` multiplications. Dispatch counts the fused operator or
+  charges the decomposed rule once at the mean inside these modules.
 - Only existing affine parameters contribute. For example, LayerNorm with
   `bias=False` adds the weight multiplication but no bias addition. Empty inputs
   contribute zero; small reductions can produce half-integer MAC-equivalents.

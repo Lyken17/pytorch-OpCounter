@@ -164,3 +164,11 @@ def test_report_missing_is_per_operator(capsys):
     log = capsys.readouterr().out
     assert log.count("aten.sin") == 1
     assert "Unregistered" not in log
+
+
+def test_unrelated_mean_square_is_not_rms_norm():
+    class MeanSquare(nn.Module):
+        def forward(self, x):
+            return x.square().mean(-1, keepdim=True)
+
+    assert profile(MeanSquare(), (torch.ones(2, 4),), backend="TorchDispatchMode") == (0, 0)

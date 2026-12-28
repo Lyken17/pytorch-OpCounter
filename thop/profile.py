@@ -95,8 +95,9 @@ def profile(
     report_missing=False,
     *,
     count_functional=True,
+    kwargs=None,
 ):
-    """Count operations for one forward pass and all unique model parameters."""
+    """Profile one forward pass, passing extra keyword arguments via kwargs."""
     return _profile(
         model,
         inputs,
@@ -105,6 +106,7 @@ def profile(
         report_missing,
         ret_layer_info=ret_layer_info,
         count_functional=count_functional,
+        kwargs=kwargs,
     )
 
 
@@ -145,6 +147,7 @@ def _profile(
     ret_layer_info=False,
     leaves_only=False,
     count_functional=False,
+    kwargs=None,
 ):
     custom_ops = custom_ops or {}
     counts = {}
@@ -186,10 +189,12 @@ def _profile(
         if functional is not None:
             cleanup.enter_context(functional)
         with torch.no_grad():
+            if kwargs is None:
+                kwargs = {}
             if isinstance(inputs, Mapping):
-                model(**inputs)
+                model(**inputs, **kwargs)
             else:
-                model(*inputs)
+                model(*inputs, **kwargs)
 
     # A module shared across branches has already accumulated all its calls.
     visited = set()

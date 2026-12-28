@@ -1,22 +1,33 @@
-from distutils.version import LooseVersion
+from collections.abc import Mapping
+from contextlib import ExitStack
+from inspect import signature
 
-from thop.vision.basic_hooks import *
-from thop.rnn_hooks import *
+import torch
+from torch import nn
 
-
-# logger = logging.getLogger(__name__)
-# logger.setLevel(logging.INFO)
-
-from .utils import prGreen, prRed, prYellow
-
-if LooseVersion(torch.__version__) < LooseVersion("1.0.0"):
-    logging.warning(
-        "You are using an old version PyTorch {version}, which THOP does NOT support.".format(
-            version=torch.__version__
-        )
-    )
-
-default_dtype = torch.float64
+from .functional import FunctionalCounter
+from .rnn_hooks import (
+    count_gru,
+    count_gru_cell,
+    count_lstm,
+    count_lstm_cell,
+    count_rnn,
+    count_rnn_cell,
+)
+from .utils import prRed
+from .vision.basic_hooks import (
+    count_adap_avgpool,
+    count_avgpool,
+    count_convNd,
+    count_linear,
+    count_multihead_attention,
+    count_normalization,
+    count_prelu,
+    count_relu,
+    count_softmax,
+    count_upsample,
+    zero_ops,
+)
 
 register_hooks = {
     nn.ZeroPad2d: zero_ops,  # padding does not involve any multiplication.
@@ -26,6 +37,7 @@ register_hooks = {
     nn.ConvTranspose1d: count_convNd,
     nn.ConvTranspose2d: count_convNd,
     nn.ConvTranspose3d: count_convNd,
+    nn.SyncBatchNorm: count_normalization,
     nn.BatchNorm1d: count_normalization,
     nn.BatchNorm2d: count_normalization,
     nn.BatchNorm3d: count_normalization,
@@ -51,6 +63,9 @@ register_hooks = {
     nn.AdaptiveAvgPool2d: count_adap_avgpool,
     nn.AdaptiveAvgPool3d: count_adap_avgpool,
     nn.Linear: count_linear,
+    nn.MultiheadAttention: count_multihead_attention,
+    nn.Embedding: zero_ops,
+    nn.Identity: zero_ops,
     nn.Dropout: zero_ops,
     nn.Upsample: count_upsample,
     nn.UpsamplingBilinear2d: count_upsample,
@@ -65,93 +80,10 @@ register_hooks = {
     nn.PixelShuffle: zero_ops,
 }
 
-if LooseVersion(torch.__version__) >= LooseVersion("1.1.0"):
-    register_hooks.update({nn.SyncBatchNorm: count_normalization})
-
 
 def profile_origin(model, inputs, custom_ops=None, verbose=True, report_missing=False):
-    handler_collection = []
-    types_collection = set()
-    if custom_ops is None:
-        custom_ops = {}
-    if report_missing:
-        verbose = True
-
-    def add_hooks(m):
-        if len(list(m.children())) > 0:
-            return
-
-        if hasattr(m, "total_ops") or hasattr(m, "total_params"):
-            logging.warning(
-                "Either .total_ops or .total_params is already defined in %s. "
-                "Be careful, it might change your code's behavior." % str(m)
-            )
-
-        m.register_buffer("total_ops", torch.zeros(1, dtype=default_dtype))
-        m.register_buffer("total_params", torch.zeros(1, dtype=default_dtype))
-
-        for p in m.parameters():
-            m.total_params += torch.DoubleTensor([p.numel()])
-
-        m_type = type(m)
-
-        fn = None
-        if (
-            m_type in custom_ops
-        ):  # if defined both op maps, use custom_ops to overwrite.
-            fn = custom_ops[m_type]
-            if m_type not in types_collection and verbose:
-                print("[INFO] Customize rule %s() %s." % (fn.__qualname__, m_type))
-        elif m_type in register_hooks:
-            fn = register_hooks[m_type]
-            if m_type not in types_collection and verbose:
-                print("[INFO] Register %s() for %s." % (fn.__qualname__, m_type))
-        else:
-            if m_type not in types_collection and report_missing:
-                prRed(
-                    "[WARN] Cannot find rule for %s. Treat it as zero Macs and zero Params."
-                    % m_type
-                )
-
-        if fn is not None:
-            handler = m.register_forward_hook(fn)
-            handler_collection.append(handler)
-        types_collection.add(m_type)
-
-    training = model.training
-
-    model.eval()
-    model.apply(add_hooks)
-
-    with torch.no_grad():
-        model(*inputs)
-
-    total_ops = 0
-    total_params = 0
-    for m in model.modules():
-        if len(list(m.children())) > 0:  # skip for non-leaf module
-            continue
-        total_ops += m.total_ops
-        total_params += m.total_params
-
-    total_ops = total_ops.item()
-    total_params = total_params.item()
-
-    # reset model to original status
-    model.train(training)
-    for handler in handler_collection:
-        handler.remove()
-
-    # remove temporal buffers
-    for n, m in model.named_modules():
-        if len(list(m.children())) > 0:
-            continue
-        if "total_ops" in m._buffers:
-            m._buffers.pop("total_ops")
-        if "total_params" in m._buffers:
-            m._buffers.pop("total_params")
-
-    return total_ops, total_params
+    """Legacy entry point that only attaches rules to leaf modules."""
+    return _profile(model, inputs, custom_ops, verbose, report_missing, leaves_only=True)
 
 
 def profile(
@@ -161,87 +93,129 @@ def profile(
     verbose=True,
     ret_layer_info=False,
     report_missing=False,
+    *,
+    count_functional=True,
 ):
-    handler_collection = {}
-    types_collection = set()
-    if custom_ops is None:
-        custom_ops = {}
-    if report_missing:
-        # overwrite `verbose` option when enable report_missing
-        verbose = True
+    """Count operations for one forward pass and all unique model parameters."""
+    return _profile(
+        model,
+        inputs,
+        custom_ops,
+        verbose,
+        report_missing,
+        ret_layer_info=ret_layer_info,
+        count_functional=count_functional,
+    )
 
-    def add_hooks(m: nn.Module):
-        m.register_buffer("total_ops", torch.zeros(1, dtype=torch.float64))
-        m.register_buffer("total_params", torch.zeros(1, dtype=torch.float64))
 
-        # for p in m.parameters():
-        #     m.total_params += torch.DoubleTensor([p.numel()])
+def _counter_hook(rule, counts):
+    def hook(module, inputs, kwargs, output):
+        if kwargs:
+            inputs = signature(module.forward).bind(*inputs, **kwargs).args
+        # Expose the legacy hook API only while the rule runs. Shadow existing
+        # attributes (including buffers) without touching the model's state_dict.
+        attrs = vars(module)
+        names = ("total_ops", "total_params")
+        saved = {name: attrs[name] for name in names if name in attrs}
+        # Module.__setattr__ routes += through the buffer/parameter registry.
+        for key in ("_buffers", "_parameters"):
+            if any(name in attrs[key] for name in names):
+                saved[key] = attrs[key]
+                attrs[key] = {k: v for k, v in attrs[key].items() if k not in names}
+        attrs["total_ops"] = counts[module]
+        attrs["total_params"] = torch.zeros_like(counts[module])
+        try:
+            rule(module, inputs, output)
+            counts[module] = module.total_ops
+        finally:
+            for name in names:
+                attrs.pop(name, None)
+            attrs.update(saved)
 
-        m_type = type(m)
+    return hook
 
-        fn = None
-        if m_type in custom_ops:
-            # if defined both op maps, use custom_ops to overwrite.
-            fn = custom_ops[m_type]
-            if m_type not in types_collection and verbose:
-                print("[INFO] Customize rule %s() %s." % (fn.__qualname__, m_type))
-        elif m_type in register_hooks:
-            fn = register_hooks[m_type]
-            if m_type not in types_collection and verbose:
-                print("[INFO] Register %s() for %s." % (fn.__qualname__, m_type))
-        else:
-            if m_type not in types_collection and report_missing:
-                prRed(
-                    "[WARN] Cannot find rule for %s. Treat it as zero Macs and zero Params."
-                    % m_type
+
+def _profile(
+    model,
+    inputs,
+    custom_ops,
+    verbose,
+    report_missing,
+    *,
+    ret_layer_info=False,
+    leaves_only=False,
+    count_functional=False,
+):
+    custom_ops = custom_ops or {}
+    counts = {}
+    reported = set()
+    states = {module: module.training for module in model.modules()}
+
+    functional = FunctionalCounter(counts) if count_functional else None
+    with ExitStack() as cleanup:
+        for module, training in states.items():
+            cleanup.callback(setattr, module, "training", training)
+        model.eval()
+
+        for module in states:
+            if leaves_only and next(module.children(), None) is not None:
+                continue
+            cls = type(module)
+            rule = custom_ops.get(cls, register_hooks.get(cls))
+            if cls not in reported:
+                if rule is not None and (verbose or report_missing):
+                    action = "Customize" if cls in custom_ops else "Register"
+                    name = getattr(rule, "__qualname__", type(rule).__name__)
+                    print(f"[INFO] {action} {name}() for {cls}.")
+                elif rule is None and report_missing:
+                    prRed(f"[WARN] Cannot find MAC rule for {cls}. No module-level estimate.")
+                reported.add(cls)
+            if rule is not None:
+                counts[module] = torch.zeros(1, dtype=torch.float64, device="cpu")
+                handle = module.register_forward_hook(_counter_hook(rule, counts), with_kwargs=True)
+                cleanup.callback(handle.remove)
+
+            if functional is not None:
+                cleanup.callback(
+                    module.register_forward_pre_hook(functional.enter, prepend=True).remove
+                )
+                cleanup.callback(
+                    module.register_forward_hook(functional.leave, always_call=True).remove
                 )
 
-        if fn is not None:
-            handler_collection[m] = (
-                m.register_forward_hook(fn),
-                m.register_forward_hook(count_parameters),
-            )
-        types_collection.add(m_type)
-
-    prev_training_status = model.training
-
-    model.eval()
-    model.apply(add_hooks)
-
-    with torch.no_grad():
-        model(*inputs)
-
-    def dfs_count(module: nn.Module, prefix="\t") -> (int, int):
-        total_ops, total_params = module.total_ops.item(), 0
-        ret_dict = {}
-        for n, m in module.named_children():
-            # if not hasattr(m, "total_ops") and not hasattr(m, "total_params"):  # and len(list(m.children())) > 0:
-            #     m_ops, m_params = dfs_count(m, prefix=prefix + "\t")
-            # else:
-            #     m_ops, m_params = m.total_ops, m.total_params
-            next_dict = {}
-            if m in handler_collection and not isinstance(
-                m, (nn.Sequential, nn.ModuleList)
-            ):
-                m_ops, m_params = m.total_ops.item(), m.total_params.item()
+        if functional is not None:
+            cleanup.enter_context(functional)
+        with torch.no_grad():
+            if isinstance(inputs, Mapping):
+                model(**inputs)
             else:
-                m_ops, m_params, next_dict = dfs_count(m, prefix=prefix + "\t")
-            ret_dict[n] = (m_ops, m_params, next_dict)
-            total_ops += m_ops
-            total_params += m_params
-        # print(prefix, module._get_name(), (total_ops, total_params))
-        return total_ops, total_params, ret_dict
+                model(*inputs)
 
-    total_ops, total_params, ret_dict = dfs_count(model)
+    # A module shared across branches has already accumulated all its calls.
+    visited = set()
 
-    # reset model to original status
-    model.train(prev_training_status)
-    for m, (op_handler, params_handler) in handler_collection.items():
-        op_handler.remove()
-        params_handler.remove()
-        m._buffers.pop("total_ops")
-        m._buffers.pop("total_params")
+    def collect(module):
+        if module in visited:
+            return 0, {}
+        visited.add(module)
+        ops = counts[module].item() if module in counts else 0
+        if functional is not None:
+            ops += functional.macs.get(module, 0)
+        layers = {}
+        if module in counts and (
+            type(module) in custom_ops or not isinstance(module, (nn.Sequential, nn.ModuleList))
+        ):
+            return ops, layers
+        for name, child in module.named_children():
+            child_ops, children = collect(child)
+            ops += child_ops
+            if ret_layer_info:
+                params = sum(p.numel() for p in child.parameters())
+                layers[name] = (child_ops, params, children)
+        return ops, layers
 
+    ops, layers = collect(model)
+    params = sum(p.numel() for p in model.parameters())
     if ret_layer_info:
-        return total_ops, total_params, ret_dict
-    return total_ops, total_params
+        return ops, params, layers
+    return ops, params

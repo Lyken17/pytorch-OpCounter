@@ -1,14 +1,6 @@
-import logging
 import torch
 import torch as th
 import torch.nn as nn
-from distutils.version import LooseVersion
-
-if LooseVersion(torch.__version__) < LooseVersion("1.8.0"):
-    logging.warning(
-        f"torch.fx requires version higher than 1.8.0. "
-        f"But You are using an old version PyTorch {torch.__version__}. "
-    )
 
 
 def count_clamp(input_shapes, output_shapes):

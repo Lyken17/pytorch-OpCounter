@@ -11,6 +11,7 @@ OR
 ## How to use 
 * Basic usage 
     ```python
+    import torch
     from torchvision.models import resnet50
     from thop import profile
     model = resnet50()
@@ -38,6 +39,44 @@ OR
     macs, params = clever_format([macs, params], "%.3f")
     ```    
     
+## Transformers and attention
+
+Pass a mapping such as a Hugging Face `BatchEncoding` to call `model(**inputs)`.
+Tuples still call `model(*inputs)`. For example, this runs locally without weights
+from the Hub.
+
+```python
+import torch
+from transformers import BertConfig, BertModel
+from thop import profile
+
+model = BertModel(BertConfig(hidden_size=64, num_hidden_layers=2,
+                             num_attention_heads=4, intermediate_size=128))
+tokens = torch.ones(1, 16, dtype=torch.long)
+macs, params = profile(model, {"input_ids": tokens, "attention_mask": tokens})
+```
+
+- Parameters include frozen and unused weights. Shared parameters count once
+  for the whole model. Per-layer counts include each layer's own subtree.
+- `profile` counts dense matrix products (`@`, `matmul`, `mm`, `bmm`, `addmm`),
+  functional linear projections and scaled dot-product attention in modules
+  without a registered rule. Use `count_functional=False` for module rules only.
+  A custom rule for a composite module should cover the entire module.
+- Attention counts both dense products even for causal or masked inputs.
+  `nn.MultiheadAttention` also includes its projections. These estimates exclude
+  attention softmax, masking and scaling. Other functional operations such as
+  `einsum` and third-party fused kernels may be missed.
+- The older `profile_origin` entry point only applies leaf module rules.
+
+## Testing
+
+Install a matching PyTorch and TorchVision pair, then run
+`python -m pip install ".[test]"` and `python -m pytest -q`.
+TorchVision and Transformers are optional for the core package. The CPU tests
+use randomly initialized models and require no network access after installation.
+To benchmark selected classifiers, run
+`python -m benchmark.evaluate_famous_models resnet50 vit_b_16`.
+
 ## Results of Recent Models
 
 The implementation are adapted from `torchvision`. Following results can be obtained using [benchmark/evaluate_famous_models.py](benchmark/evaluate_famous_models.py).

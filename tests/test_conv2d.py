@@ -1,4 +1,3 @@
-from jinja2 import StrictUndefined
 import pytest
 import torch
 import torch.nn as nn

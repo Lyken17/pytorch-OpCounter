@@ -1,29 +1,25 @@
+import argparse
+
 import torch
 from torchvision import models
-from thop.profile import profile
 
-model_names = sorted(
-    name
-    for name in models.__dict__
-    if name.islower()
-    and not name.startswith("__")  # and "inception" in name
-    and callable(models.__dict__[name])
-)
+from thop import profile
 
-print("%s | %s | %s" % ("Model", "Params(M)", "FLOPs(G)"))
-print("---|---|---")
 
-device = "cpu"
-if torch.cuda.is_available():
-    device = "cuda"
+def evaluate(name, device):
+    model = models.get_model(name, weights=None).to(device)
+    size = 299 if name == "inception_v3" else getattr(model, "image_size", 224)
+    inputs = torch.randn(1, 3, size, size, device=device)
+    return profile(model, (inputs,), verbose=False)
 
-for name in model_names:
-    model = models.__dict__[name]().to(device)
-    dsize = (1, 3, 224, 224)
-    if "inception" in name:
-        dsize = (1, 3, 299, 299)
-    inputs = torch.randn(dsize).to(device)
-    total_ops, total_params = profile(model, (inputs,), verbose=False)
-    print(
-        "%s | %.2f | %.2f" % (name, total_params / (1000 ** 2), total_ops / (1000 ** 3))
-    )
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Profile TorchVision classification models")
+    parser.add_argument("models", nargs="*", help="Model names (default: all classifiers)")
+    args = parser.parse_args()
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    print("Model | Params(M) | MACs(G)")
+    print("---|---|---")
+    for name in args.models or models.list_models(module=models):
+        ops, params = evaluate(name, device)
+        print(f"{name} | {params / 1e6:.2f} | {ops / 1e9:.2f}")

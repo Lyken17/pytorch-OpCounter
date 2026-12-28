@@ -145,3 +145,13 @@ def count_linear(m, x, y):
     num_elements = y.numel()
 
     m.total_ops += calculate_linear(total_mul, num_elements)
+
+
+def count_multihead_attention(m, x, y):
+    """Count Q/K/V and output projections plus both dense attention products."""
+    query, key, value = x[:3]
+    dim = m.embed_dim
+    seq_axis = 1 if m.batch_first and query.ndim == 3 else 0
+    source = key.size(seq_axis) + int(m.bias_k is not None) + int(m.add_zero_attn)
+    projections = (query.numel() + key.numel() + value.numel() + y[0].numel()) * dim
+    m.total_ops += projections + 2 * query.numel() * source

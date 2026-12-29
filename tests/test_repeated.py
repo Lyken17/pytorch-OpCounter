@@ -40,6 +40,8 @@ class Decoder(nn.Module):
                 x = layer(hidden_states=x, position_embeddings=positions, **kwargs)
             else:
                 x = layer(x, position_embeddings=positions, **kwargs)
+            if kwargs.get("return_tuple"):
+                (x,) = x
             if truncate and i == 0:
                 x = x[:, :-1]
             if fail and i == 1:
@@ -51,7 +53,7 @@ class Decoder(nn.Module):
 @pytest.mark.parametrize("details", [False, True])
 def test_hybrid_stack(backend, details):
     model = Decoder()
-    inputs = {"x": torch.ones(2, 3, 4), "keyword": details, "use_cache": False}
+    inputs = {"x": torch.ones(2, 3, 4), "keyword": details, "use_cache": False, "return_tuple": details}
     options = {"backend": backend, "verbose": False, "ret_layer_info": details}
     full = profile(model, inputs, **options)
     assert model.calls == list(range(8))
@@ -175,7 +177,6 @@ def test_distinguish_parameter_and_buffer_metadata():
         ({"fail": True}, RuntimeError),
         ({"truncate": True}, ValueError),
         ({"use_cache": True}, ValueError),
-        ({"return_tuple": True}, ValueError),
     ],
 )
 def test_stack_restored_on_error(kwargs, error):
@@ -245,3 +246,103 @@ def test_auto_transformer_stack(architecture, backend):
     for block in stack[1:]:
         block.to("meta")
     assert profile(model, inputs, repeat_blocks=True, **options) == full
+
+
+@pytest.mark.parametrize("backend", ["ModuleHook", "TorchDispatchMode"])
+@pytest.mark.parametrize("nested", [False, True])
+def test_multiple_outputs_pass_current_state_between_layers(backend, nested):
+    from collections import UserDict, namedtuple
+
+    Result = namedtuple("Result", ["hidden", "state"])
+    calls = []
+
+    class Layer(nn.Module):
+        def __init__(self, layer_idx):
+            super().__init__()
+            self.layer_idx = layer_idx
+            self.phase = "early" if layer_idx < 3 else "late"
+            self.write = layer_idx == 3
+            self.proj = nn.Linear(4, 4)
+            self.mix = nn.Linear(2, 2)
+
+        def forward(self, x, mix, *, shared, selection):
+            calls.append(self.layer_idx)
+            if self.write:
+                shared["late"] = (x[:, :3],)
+            if self.phase == "late":
+                x = x + shared["late"][0].sum(-1, keepdim=True)
+            # Only identity distinguishes the two entries in selection.
+            route = selection["choices"][1]
+            if nested:
+                return Result(self.proj(x), {"mix": self.mix(mix), "aux": [route, None]})
+            return self.proj(x), self.mix(mix), route, None
+
+    class Stack(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.stages = nn.ModuleList(Layer(i) for i in range(7))
+
+        def forward(self, x):
+            shared = UserDict()
+            mix = x[:, :2]
+            for i, layer in enumerate(self.stages):
+                hidden, previous = x, mix + 1
+                selected = torch.full((2, 1), i)
+                choices = (selected + 1, selected)
+                result = layer(hidden, previous, shared=shared, selection={"choices": choices})
+                if nested:
+                    x, mix = result.hidden, result.state["mix"]
+                    assert isinstance(result.state["aux"], list)
+                    route, unused = result.state["aux"]
+                else:
+                    x, mix, route, unused = result
+                assert route is selected and unused is None
+                if i not in calls:
+                    assert x is hidden and mix is previous
+            return x, mix
+
+    model = Stack()
+    inputs = (torch.ones(2, 4),)
+    options = {"backend": backend, "verbose": False, "ret_layer_info": True}
+    full = profile(model, inputs, **options)
+    assert calls == list(range(7))
+    calls.clear()
+    assert profile(model, inputs, repeat_blocks=True, **options) == full
+    assert calls == [0, 3, 4]
+
+
+@pytest.mark.parametrize("problem", ["ambiguous", "unmatched", "mutation", "in_place", "hidden_shape"])
+def test_unsafe_state_outputs_restore_model(problem):
+    class Layer(nn.Module):
+        def forward(self, x, first, second, shared):
+            if problem == "mutation":
+                # Even replacing a value with an identically shaped one is a write.
+                shared["value"] = shared["value"].clone()
+                return x, first
+            if problem == "ambiguous":
+                return x, first + second
+            if problem == "in_place":
+                shared["value"].add_(1)
+                return x, first
+            if problem == "hidden_shape":
+                return x[:, :1], first
+            return x, x[:, :1]
+
+    class Stack(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.stages = nn.ModuleList([Layer(), Layer()])
+
+        def forward(self, x):
+            shared = {"value": x[:, :3]}
+            for layer in self.stages:
+                x, _ = layer(x, x[:, :2], x[:, 2:], shared)
+            return x
+
+    model = Stack()
+    model.stages[1].eval()
+    modules = [(m, m.training) for m in model.modules()]
+    with pytest.raises(ValueError):
+        profile(model, (torch.ones(2, 4),), repeat_blocks=True)
+    assert [(m, m.training) for m in model.modules()] == modules
+    assert all(not m._forward_hooks and not m._forward_pre_hooks for m, _ in modules)

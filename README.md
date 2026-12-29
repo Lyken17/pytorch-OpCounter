@@ -213,22 +213,32 @@ the decoder cost is `48 × block[0] + 16 × block[3]`. The embedding, final norm
 and output projection run normally. `ret_layer_info=True` reports every original
 layer. Parameter counts include the entire model and preserve weight sharing.
 
-Use this estimate only when the work depends on shapes and fixed settings.
-Each repeated block must run once, take a hidden-state tensor first or as
-`hidden_states=`, and return a single tensor of the same shape, dtype and device.
-Skipped blocks pass their inputs through, so activations change. Structural
-checks cannot detect every branch, including routing based on tensor values,
-private configuration or `layer_idx`. Use the default full pass for those models,
-KV caching or stateful execution. Do not run the model concurrently while THOP
-temporarily substitutes blocks.
+Each repeated block must run once and take its hidden tensor first or as
+`hidden_states=`. Its first output must preserve the hidden tensor's shape,
+dtype and device. A block can also return auxiliary state, for example
+`(hidden, mix, selected_indices, None)`. THOP preserves tuple, named tuple,
+list and dict structure. For each auxiliary tensor it looks for the identical
+input object, then a unique auxiliary input with matching shape, dtype and
+device. A skipped call uses **its own inputs** to rebuild the result. Ambiguous
+or unmatched state raises an error.
+
+Layers can read shared mappings, including `UserDict`. Layers that write
+shared state must be structurally distinct so they run normally. Repeated
+blocks must treat their inputs as read-only. THOP checks for changes to
+containers and tensor versions, but tensors created in `torch.inference_mode()`
+have no version counter. Skipping changes activation values, so use the
+default full pass when tensor values or layer indices can change the work,
+when using a generation cache, or when side effects matter. Do not run the
+model concurrently while THOP temporarily substitutes blocks.
 
 Skipping execution saves time. To also save weight memory, build an untied
 model on `meta` and initialize only the visible modules inside
 `thop.repeated.representative_blocks(model)`. This uses the same automatic
 selection. If you specify a path, pass it to both the context manager and
 `profile`. The remaining weights stay on `meta`.
-See the [Qwen benchmark](benchmark/README.md#repeated-decoder-blocks)
-for the low-memory example and full-pass comparison.
+See the [Qwen](benchmark/README.md#repeated-decoder-blocks) and
+[DeepSeek](benchmark/README.md#deepseek-v41-flash) benchmarks for comparisons
+with full profiling.
 
 ## CLIP parameters and profiling devices
 

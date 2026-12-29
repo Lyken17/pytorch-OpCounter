@@ -79,3 +79,61 @@ blocks 0 and 3 plus all modules outside the stack. The example uses Qwen's
 weight initializer. Other architectures need their own initialization,
 including buffers. This helper rejects tied weights because `to_empty` can
 break sharing. The resulting partial model is for profiling only.
+
+## DeepSeek-V4.1-Flash
+
+[This benchmark](repeated_deepseek.py) tests a decoder that returns four values
+per block. With `repeat_blocks=True`, THOP runs layers 0, 1, 2, 3, 8, 9, 14, 15,
+20, 21 and 24. This includes every layer that writes shared KV data. At skipped
+positions the hidden tensor, mixing weights, selected entries and candidate
+mask pass through from the current call. After profiling, the script checks
+all 40 layer entries and the rest of the model against a full forward.
+
+The benchmark uses the [official config and tokenizer](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash)
+and the Python model definition from [Transformers PR #50919](https://github.com/huggingface/transformers/pull/50919).
+Transformers 5.27.1 needs the two additional modules below. The script imports
+code from the supplied directory, so use a trusted copy. From the THOP root,
+fetch the tested revisions without downloading checkpoint weights.
+
+```bash
+root=$(mktemp -d)
+mkdir "$root/deepseek_v41"
+hf=https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash/resolve/314113f8a7dadb388215396ba5fbee2c610a04d6
+src=https://raw.githubusercontent.com/huggingface/transformers/70b5d2c224b0d271593314bba508c50e1a6d476e/src/transformers/models/deepseek_v41
+for file in config.json tokenizer.json; do
+    curl -fsSL "$hf/$file" -o "$root/$file"
+done
+for file in configuration_deepseek_v41.py modeling_deepseek_v41.py; do
+    curl -fsSL "$src/$file" -o "$root/deepseek_v41/$file"
+done
+python -m benchmark.repeated_deepseek --config "$root" --runs 3
+```
+
+Use `--selective-only` to skip the baseline. Both modes keep the original
+parameter shapes and use synthetic BF16 weights. The 40 layers share storage
+for one bank of 384 distinct experts. Each Engram table expands one random
+row across its hash buckets. The model still routes six experts per token
+plus the shared expert. The logical parameter count of 748,979,922,544
+includes vision and Engram and excludes the DSpark draft model.
+
+The input is one sequence of 128 text tokens, with eager attention and
+experts and the generation cache disabled. Both output settings process all
+128 input tokens. Only the number of positions sent to the vocabulary
+projection changes. The results describe this eager implementation with
+simulated weights and do not measure production serving performance.
+
+On an RTX PRO 6000 Blackwell Server Edition with PyTorch 2.16.0+cu132 and
+Transformers 5.27.1, the two modes matched on every layer, total operation
+count and parameter count within each backend. Times are medians of three
+synchronized profile calls after warmup, excluding model initialization.
+
+| Backend | Logits positions | MAC-based ops in both modes | Full (40 layers) | Selective (11 layers) | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| TorchDispatchMode | 128 | 2,139,988,426,752 | 2.584 s | 0.717 s | 3.60× |
+| ModuleHook | 128 | 2,139,552,219,136 | 1.834 s | 0.516 s | 3.55× |
+| TorchDispatchMode | 1 | 2,055,925,399,552 | 2.730 s | 0.712 s | 3.83× |
+| ModuleHook | 1 | 2,055,489,191,936 | 1.840 s | 0.579 s | 3.18× |
+
+Peak allocated CUDA memory fell from 41.951 GiB to 32.946 GiB (21.5%) with
+selective allocation. The backend difference of 436,207,616 ops comes from
+eight functional `einsum` calls in the indexers that only dispatch counts.

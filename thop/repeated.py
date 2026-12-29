@@ -1,8 +1,10 @@
-"""Opt-in extrapolation for fixed-shape, stateless decoder stacks."""
+"""Opt-in extrapolation for fixed-shape decoder stacks."""
 
 from collections import Counter
+from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
 from inspect import signature
+from operator import itemgetter
 
 import torch
 from torch import nn
@@ -130,23 +132,78 @@ def representative_blocks(model, path=None):
         yield
 
 
-def _metadata(value):
-    if isinstance(value, torch.Tensor):
-        return value.shape, value.dtype, value.device
-    if isinstance(value, (list, tuple)):
-        return type(value), tuple(map(_metadata, value))
-    if isinstance(value, dict):
-        return {k: _metadata(v) for k, v in value.items()}
-    if isinstance(value, _SCALARS):
-        return type(value), value
-    raise ValueError(f"Unsupported repeated block input {type(value).__name__}. Disable caching.")
+def _tensor_meta(tensor):
+    return tensor.shape, tensor.dtype, tensor.device
 
 
-def _inputs(args, kwargs):
-    hidden = args[0] if args else kwargs.get("hidden_states")
-    if not isinstance(hidden, torch.Tensor):
-        raise TypeError("Expected a hidden-state tensor as the first argument or hidden_states")
-    return hidden, _metadata((args, kwargs))
+class _BlockInputs:
+    """Index a call's tensors and state containers by their paths in (args, kwargs)."""
+
+    def __init__(self, args, kwargs):
+        self.values = {}
+        self.metadata = self._describe((args, kwargs), ())
+        self.hidden = (0, 0) if args else (1, "hidden_states")
+        if not isinstance(self.values.get(self.hidden), torch.Tensor):
+            raise TypeError("Expected a hidden-state tensor as the first argument or hidden_states")
+
+    def _describe(self, value, path):
+        if isinstance(value, _SCALARS):
+            return type(value), value
+        if len(path) >= 2:
+            self.values[path] = value
+        if isinstance(value, torch.Tensor):
+            return _tensor_meta(value)
+        if isinstance(value, Mapping):
+            return type(value), {k: self._describe(v, (*path, k)) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return type(value), tuple(self._describe(v, (*path, i)) for i, v in enumerate(value))
+        raise ValueError(f"Unsupported repeated block input {type(value).__name__}")
+
+    def snapshot(self):
+        # Even replacing a tensor with a same-shaped one is a write that a
+        # skipped block could not reproduce. Inference tensors lack versions.
+        versions = {
+            path: (id(x), x._version if isinstance(x, torch.Tensor) and not x.is_inference() else None)
+            for path, x in self.values.items()
+        }
+        return self.metadata, versions
+
+    def bind_output(self, value, first=True):
+        """Build accessors for future calls without retaining any activations."""
+        if first and isinstance(value, torch.Tensor):
+            if _tensor_meta(value) != _tensor_meta(self.values[self.hidden]):
+                raise ValueError("Repeated blocks must preserve hidden shape, dtype and device")
+            return itemgetter(self.hidden)
+        if not first:
+            if value is None:
+                return lambda current: None
+            # Prefer an exact alias, even if other inputs have identical shapes.
+            matches = [path for path, x in self.values.items() if x is value]
+            if not matches and isinstance(value, torch.Tensor):
+                # A projected state can be new storage. Only pass it through
+                # when one auxiliary input has the same tensor metadata.
+                matches = [
+                    path for path, x in self.values.items()
+                    if path != self.hidden and isinstance(x, torch.Tensor)
+                    and _tensor_meta(x) == _tensor_meta(value)
+                ]
+            if len(matches) == 1:
+                return itemgetter(matches[0])
+            if matches or isinstance(value, torch.Tensor):
+                raise ValueError("Repeated block output needs a unique matching state input")
+
+        # The first output is the hidden state. Rebuild the outer structure
+        # while reading all leaves from the skipped call, not the measured one.
+        if isinstance(value, (tuple, list)) and value:
+            items = [self.bind_output(v, first and i == 0) for i, v in enumerate(value)]
+            cls = type(value)
+            if hasattr(value, "_fields"):  # named tuple
+                return lambda current: cls(*(get(current) for get in items))
+            return lambda current: cls(get(current) for get in items)
+        if type(value) is dict and value:
+            fields = {k: self.bind_output(value[k], first and i == 0) for i, k in enumerate(value)}
+            return lambda current: {k: get(current) for k, get in fields.items()}
+        raise ValueError(f"Unsupported repeated block output {type(value).__name__}")
 
 
 class _Skip(nn.Module):
@@ -157,11 +214,14 @@ class _Skip(nn.Module):
         self.called = False
 
     def forward(self, *args, **kwargs):
-        hidden, inputs = _inputs(args, kwargs)
-        if self.called or self.observed.get(self.index) != inputs:
-            raise ValueError("Repeated blocks must run once in order with matching inputs")
+        inputs = _BlockInputs(args, kwargs)
+        if self.called or self.index not in self.observed:
+            raise ValueError("Repeated blocks must run once in order")
+        expected, recipe = self.observed[self.index]
+        if inputs.metadata != expected:
+            raise ValueError("Repeated blocks must have matching input metadata")
         self.called = True
-        return hidden
+        return recipe(inputs.values)
 
 
 @contextmanager
@@ -178,8 +238,9 @@ def _skip_repeats(model, path, custom_ops, verbose):
 
     observed = {}
 
-    def record(index):
-        def hook(module, args, kwargs):
+    def monitor(index):
+        def before(module, args, kwargs):
+            nonlocal snapshot
             if index in observed:
                 raise ValueError("Each representative block must run once")
             # Detect positional and default cache arguments before the first
@@ -191,20 +252,23 @@ def _skip_repeats(model, path, custom_ops, verbose):
                 options.get(key) is not None for key in ("cache", "past_key_value", "past_key_values")
             ):
                 raise ValueError("Repeated blocks require use_cache=False and no cache")
-            _, observed[index] = _inputs(args, kwargs)
+            snapshot = _BlockInputs(args, kwargs).snapshot()
 
-        return hook
+        def after(module, args, kwargs, output):
+            inputs = _BlockInputs(args, kwargs)
+            if snapshot != inputs.snapshot():
+                raise ValueError("Repeated blocks cannot mutate shared inputs")
+            observed[index] = inputs.metadata, inputs.bind_output(output)
 
-    def check_output(module, args, kwargs, output):
-        hidden = args[0] if args else kwargs["hidden_states"]
-        if not isinstance(output, torch.Tensor) or _metadata(output) != _metadata(hidden):
-            raise ValueError("Repeated blocks must return one shape-preserving tensor")
+        snapshot = None
+        return before, after
 
     with ExitStack() as cleanup:
         for index in set(repeats.values()):
             block = blocks[index]
-            cleanup.callback(block.register_forward_pre_hook(record(index), with_kwargs=True).remove)
-            cleanup.callback(block.register_forward_hook(check_output, with_kwargs=True).remove)
+            before, after = monitor(index)
+            cleanup.callback(block.register_forward_pre_hook(before, with_kwargs=True).remove)
+            cleanup.callback(block.register_forward_hook(after, with_kwargs=True).remove)
         for i, index in repeats.items():
             cleanup.callback(blocks.__setitem__, i, blocks[i])
             blocks[i] = _Skip(observed, index)

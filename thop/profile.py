@@ -114,10 +114,11 @@ def profile(
     TorchDispatchMode attributes executed operators to the innermost module.
     A custom module rule owns its whole subtree in either backend.
 
-    Set repeat_blocks=True to discover a stack of stateless, fixed-shape
-    blocks or pass a ModuleList path to select one explicitly. THOP estimates
-    repeated blocks from one call per structure. The default runs every block.
-    Only use this when tensor values and layer indices cannot change the cost.
+    Set repeat_blocks=True to discover a fixed-shape stack or pass a ModuleList
+    path to select one explicitly. THOP runs one block per structure and passes
+    through hidden states and matching auxiliary inputs on skipped calls.
+    Repeated blocks must not mutate shared state or change cost based on values
+    or layer indices. The default runs every block.
     """
     if backend not in ("ModuleHook", "TorchDispatchMode"):
         raise ValueError(f"Unknown backend {backend!r}. Choose 'ModuleHook' or 'TorchDispatchMode'.")

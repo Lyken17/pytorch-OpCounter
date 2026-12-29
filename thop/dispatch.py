@@ -27,6 +27,19 @@ def _register(*names):
     return register
 
 
+@_register("add", "add_")
+def _residual_add(args, out, module):
+    # Residual merges have two equally shaped floating tensors. Exclude scalar
+    # offsets and broadcast biases; RMSNorm already includes its epsilon add.
+    if (len(args) < 2 or not isinstance(args[1], torch.Tensor)
+            or args[0].shape != args[1].shape
+            or not args[0].is_floating_point() or not args[1].is_floating_point()
+            or is_rms_norm(module)):
+        return 0
+    # One scalar FLOP per output, expressed in MAC-equivalents.
+    return out.numel() / 2
+
+
 @_register("dot", "mv", "mm", "bmm", "matmul", "linear")
 def _product(args, out, module):
     return out.numel() * args[0].size(-1)

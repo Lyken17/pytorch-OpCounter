@@ -6,11 +6,11 @@ import torch
 from thop import profile, profile_origin
 
 
-def check_model(model, inputs, expected):
+def check_model(model, inputs, expected, dispatch_adds=0):
     keys = list(model.state_dict())
     for backend in ("ModuleHook", "TorchDispatchMode"):
         macs, params = profile(model, inputs, verbose=False, backend=backend)
-        assert macs == expected, backend
+        assert macs == expected + (dispatch_adds if backend == "TorchDispatchMode" else 0), backend
         assert params == sum(p.numel() for p in model.parameters()), backend
         assert list(model.state_dict()) == keys
         assert model.training
@@ -19,7 +19,10 @@ def check_model(model, inputs, expected):
 def test_resnet50():
     models = pytest.importorskip("torchvision.models")
     model = models.resnet50(weights=None)
-    check_model(model, (torch.randn(1, 3, 224, 224),), 4_111_514_624)
+    check_model(model, (torch.randn(1, 3, 224, 224),), 4_111_514_624, dispatch_adds=sum(
+        blocks * channels * size * size / 2
+        for blocks, channels, size in [(3, 256, 56), (4, 512, 28), (6, 1024, 14), (3, 2048, 7)]
+    ))
 
 
 def test_vision_transformer():
@@ -38,7 +41,8 @@ def test_vision_transformer():
     attention = 4 * 5 * 8 * 8 + 2 * 5 * 5 * 8
     mlp = 2 * 5 * 8 * 16
     norms = 3 * (7 * 5 * 8 + 2 * 5) / 2
-    check_model(model, (torch.randn(1, 3, 16, 16),), patches + attention + mlp + norms + 8 * 3)
+    check_model(model, (torch.randn(1, 3, 16, 16),), patches + attention + mlp + norms + 8 * 3,
+                dispatch_adds=3 * 5 * 8 / 2)  # Position embedding and two residual sums.
 
 
 @pytest.mark.parametrize("backend", ["eager", "sdpa"])
@@ -78,7 +82,10 @@ def test_transformers(architecture, backend):
     attention = 4 * 4 * 8 * 8 + 2 * 4 * 4 * 8
     mlp = 2 * 4 * 8 * 16
     norms = 3 * (7 * 4 * 8 + 2 * 4) / 2
-    check_model(model, inputs, attention + mlp + norms + head)
+    check_model(model, inputs, attention + mlp + norms + head,
+                dispatch_adds=64 if architecture == "bert" else 80)
+    # BERT: two embedding sums and two residuals, each 32 elements / 2.
+    # GPT-2: embedding + two residuals, plus a 64-element attention mask sum / 2.
 
 
 def test_llama_grouped_query_attention():
@@ -106,6 +113,8 @@ def test_llama_grouped_query_attention():
         model,
         {"input_ids": torch.ones(1, 8, dtype=torch.long)},
         projections + attention + mlp + head + norms,
+        dispatch_adds=2 * 8 * 16 / 2 + (8 * 16 + 8 * 8) / 2,
+        # Two residuals plus the Q/K rotary embedding sums.
     )
 
 

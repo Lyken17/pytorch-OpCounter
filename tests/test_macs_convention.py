@@ -1,12 +1,47 @@
 """Dense MAC counts exclude separate bias additions; legacy names stay usable."""
 
+from functools import partial
+
 import pytest
 import torch
 from torch import nn
 from torch.nn import functional as F
 
-from thop import profile
+from thop import profile, profile_origin
 from thop.vision.calc_func import calculate_conv_macs, calculate_conv2d_flops
+
+
+@pytest.mark.parametrize("addition", ["operator", "inplace", "torch"])
+@pytest.mark.parametrize("backend", ["ModuleHook", "TorchDispatchMode", "origin"])
+def test_issue_221_residual_additions(backend, addition):
+    class Residual(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = nn.Conv2d(2, 2, 1, bias=False)
+
+        def forward(self, x):
+            out = self.conv(x)
+            if addition == "inplace":
+                out += x
+                return out
+            if addition == "torch":
+                return torch.add(out, x)
+            return out + x
+
+    profiler = profile_origin if backend == "origin" else partial(profile, backend=backend)
+    # Dispatch adds 32 scalar additions / 2 to the 64 convolution MACs.
+    expected = 80 if backend == "TorchDispatchMode" else 64
+    assert profiler(Residual(), (torch.ones(1, 2, 4, 4),), verbose=False) == (expected, 4)
+
+
+@pytest.mark.parametrize("backend", ["ModuleHook", "TorchDispatchMode"])
+def test_issue_221_resnet_basic_block(backend):
+    resnet = pytest.importorskip("torchvision.models.resnet")
+    block = resnet.BasicBlock(2, 2)
+    # Two 3x3 convolutions (576 each) and two affine evaluation BatchNorms
+    # (64 each), plus 16 MAC-equivalents for the residual sum in dispatch.
+    expected = 1296 if backend == "TorchDispatchMode" else 1280
+    assert profile(block, (torch.ones(1, 2, 4, 4),), backend=backend, verbose=False) == (expected, 80)
 
 
 @pytest.mark.parametrize(

@@ -89,20 +89,46 @@ compare totals and print any differences in each module's own MACs. The
 benchmark uses random FP32 weights and needs about 27 GB for the Llama-7B
 weights alone. Input shapes are `1 × 3 × 224 × 224` for images and `1 × 128`
 for tokens. With PyTorch 2.16.0, TorchVision 0.29.2 and Transformers 5.27.1,
-the two backends agreed on CPU and CUDA.
+the original benchmark baseline agreed on CPU and CUDA. The dispatch totals
+below include the added same-shape addition rule (rerun on CPU); these sums
+explain the differences between backends.
 
 | Model | ModuleHook MAC-based ops | TorchDispatchMode MAC-based ops | Parameters (both) |
 | --- | ---: | ---: | ---: |
-| ResNet-50 | 4,111,514,624 | 4,111,514,624 | 25,557,032 |
-| ViT-B/16 | 17,577,071,549 | 17,577,071,549 | 86,567,656 |
-| BERT-base | 11,182,820,480 | 11,182,820,480 | 109,482,240 |
-| Llama-7B | 850,069,037,184 | 850,069,037,184 | 6,738,415,616 |
+| ResNet-50 | 4,111,514,624 | 4,114,274,304 | 25,557,032 |
+| ViT-B/16 | 17,577,071,549 | 17,578,962,749 | 86,567,656 |
+| BERT-base | 11,182,820,480 | 11,184,098,432 | 109,482,240 |
+| Llama-7B | 850,069,037,184 | 850,102,591,616 | 6,738,415,616 |
 
 Llama-7B runs two RMSNorms per decoder layer and one final RMSNorm. With
 32 layers, 128 tokens and hidden size 4,096, the 65 calls contribute
 `65 * 128 * (2 * 4096 + 1) = 68,165,760` MAC-equivalents.
 
 ## MACs, FLOPs and bias additions
+
+### Are ResNet residual additions counted? (issue #221)
+
+With `backend="TorchDispatchMode"`, yes. `out += identity`, `out + identity`
+and `torch.add(out, identity)` contribute `out.numel() / 2` MAC-equivalents:
+one scalar addition is one FLOP, expressed using the same FLOPs / 2 convention
+as normalization. For example, a ResNet BasicBlock with 2 channels and input
+`(1, 2, 4, 4)` returns 1,296 MAC-based ops, including 16 for its 32 residual
+additions. `ModuleHook` and `profile_origin` still return 1,280.
+
+The dispatch rule covers `aten.add` and `aten.add_`, including `out=` variants,
+when both operands are floating-point tensors of the same shape. It also counts
+other same-shape sums, such as positional embeddings and rotary embedding sums;
+operator dispatch cannot identify the semantic purpose of an addition.
+Broadcast additions, scalar offsets and integer additions contribute zero.
+The optional `alpha` scaling multiplication is excluded. RMSNorm additions
+remain covered by its existing normalization estimate to avoid double counting.
+Dense convolution/linear bias and fused `addmm` rules are unchanged.
+
+A `custom_ops` rule for a residual block replaces all counts inside that block,
+including residual additions and convolutions. Doubling the aggregate estimate
+still does not give a complete scalar FLOPs count.
+
+### Counting convention
 
 The first value from `profile` / `profile_origin`, conventionally named `macs`,
 is a **MAC-based operation estimate**. The second is the number of unique model
@@ -116,6 +142,7 @@ same convention.
 | Conv1d/2d/3d | `output.numel() * (in_channels / groups) * kernel_volume` MACs | Excluded |
 | Linear / functional linear | `output.numel() * in_features` MACs | Excluded |
 | Matrix products, including `addmm` | Dense product MACs | Bias/input addition and separate scaling excluded |
+| Same-shape floating tensor addition (dispatch only) | `output.numel() / 2` MAC-equivalents | Broadcast/scalar offsets excluded |
 | Normalization | Logical FLOPs / 2, as detailed below | Affine operations included in that estimate |
 
 Dense counts include the batch, sequence and spatial output dimensions. Bias

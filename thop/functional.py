@@ -7,8 +7,9 @@ import torch
 from torch.nn import functional as F
 from torch.overrides import TorchFunctionMode
 
-from .vision.calc_func import rms_norm_macs
+from .vision.calc_func import layer_norm_macs, rms_norm_macs
 
+_LAYER_NORM = (F.layer_norm, torch.layer_norm, torch.native_layer_norm)
 _RMS_NORM = (getattr(F, "rms_norm", None), getattr(torch, "rms_norm", None))
 
 _MATMUL = {
@@ -53,6 +54,11 @@ class FunctionalCounter(TorchFunctionMode):
             query, key = arg(0, "query"), arg(1, "key")
             # Q @ K.T and probabilities @ V, including grouped query heads.
             macs = (query.numel() + result.numel()) * key.size(-2)
+        elif func in _LAYER_NORM:
+            x, shape = arg(0, "input"), arg(1, "normalized_shape")
+            weight = args[2] if len(args) > 2 else kwargs.get("weight")
+            bias = args[3] if len(args) > 3 else kwargs.get("bias")
+            macs = layer_norm_macs(x, shape, weight, bias)
         elif func in _RMS_NORM:
             x, shape = arg(0, "input"), arg(1, "normalized_shape")
             weight = args[2] if len(args) > 2 else kwargs.get("weight")

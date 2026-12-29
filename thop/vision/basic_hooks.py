@@ -54,9 +54,9 @@ def count_normalization(m, x, y):
         return
 
     if isinstance(m, nn.LayerNorm):
-        input_stats = True
-        groups = numel // prod(m.normalized_shape)
-    elif isinstance(m, nn.modules.instancenorm._InstanceNorm):
+        m.total_ops += layer_norm_macs(x, m.normalized_shape, m.weight, m.bias)
+        return
+    if isinstance(m, nn.modules.instancenorm._InstanceNorm):
         input_stats = m.training or not m.track_running_stats
         spatial_dims = m._get_no_batch_dim() - 1
         groups = numel // prod(x.shape[-spatial_dims:])

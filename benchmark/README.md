@@ -184,22 +184,78 @@ They exclude initialization and do not represent production inference speed.
 
 ### Results
 
-All four comparisons matched the full run down to individual submodules.
+Both backends agree down to individual submodules, in full and selective runs.
 Times are medians of three synchronized profile calls after warmup on an
 RTX PRO 6000 Blackwell Server Edition, PyTorch 2.16.0+cu132 and Transformers
 5.28.0.dev0.
 
 | Backend | Logits positions | MAC-based ops in both modes | Full (106 calls) | Selective (8 calls) | Speedup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| TorchDispatchMode | 128 | 7,099,187,937,280 | 6.677 s | 0.384 s | 17.39× |
-| ModuleHook | 128 | 7,099,186,730,368 | 5.230 s | 0.301 s | 17.38× |
-| TorchDispatchMode | 1 | 6,978,336,931,840 | 6.867 s | 0.393 s | 17.47× |
-| ModuleHook | 1 | 6,978,335,724,928 | 5.223 s | 0.304 s | 17.18× |
+| TorchDispatchMode | 128 | 7,099,187,937,280 | 6.765 s | 0.374 s | 18.09× |
+| ModuleHook | 128 | 7,099,187,937,280 | 5.210 s | 0.298 s | 17.48× |
+| TorchDispatchMode | 1 | 6,978,336,931,840 | 6.774 s | 0.378 s | 17.92× |
+| ModuleHook | 1 | 6,978,336,931,840 | 5.277 s | 0.299 s | 17.65× |
 
 Peak allocated CUDA memory fell from 53.995 GiB to 24.388 GiB (54.8%) with
-selective allocation. Both backends now count 425 calls to `GlmLoopRMSNorm`,
-adding 404,542,592 MAC-equivalents to each result. ModuleHook also picks up
-two functional RMSNorm calls before the loop gates, adding 2,359,552 more.
-Dispatch already counted those calls. The remaining difference comes from 21
-indexer LayerNorm calls that only dispatch counts, or `21 × 57,472 = 1,206,912`
-MAC-equivalents.
+selective allocation. Both backends count the same 21 indexer LayerNorm
+calls. Each normalizes 128 groups of width 128 with weight and bias.
+Functional LayerNorm coverage adds `21 × (7 × 128 × 128 / 2 + 128) = 1,206,912`
+MAC-equivalents to ModuleHook and closes the gap with dispatch.
+
+### FLOPs validation
+
+The benchmark runs [PyTorch's FlopCounterMode](https://github.com/pytorch/pytorch/blob/v2.16.0/torch/utils/flop_counter.py)
+on a separate full forward outside the timed region. For this eager text
+model it counts matrix products at two FLOPs per MAC. THOP also estimates
+normalization work. The benchmark calculates that term independently from
+the config and checks the sum against both profilers.
+
+| Logits positions | PyTorch matrix FLOPs | Normalization FLOPs | THOP MAC-based ops × 2 | Difference after including norms |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 14,197,559,656,448 | 816,218,112 | 14,198,375,874,560 | 0 |
+| 1 | 13,955,857,645,568 | 816,218,112 | 13,956,673,863,680 | 0 |
+
+The normalization term covers four weighted RMSNorms per decoder visit, one
+final RMSNorm, two unweighted loop-gate RMSNorms and 21 indexer LayerNorms.
+These totals describe the covered operations. They omit scalar work such as
+routing, softmax and activation functions. Keeping only the last logit saves
+127 output projections. Both rows still include the whole 128-token prefill.
+
+With all logits, the result is **110.9248 GFLOPs per input token**.
+[LLM Anatomy](https://www.llmanatomy.com/model/glm-5.4/#flops) estimates
+**110.9 GFLOPs/token** for the weight term alone. The unrounded estimate
+(`2 × 55,428,237,314`) is about 0.062% below our total. This close agreement
+partly reflects offsetting differences in what is counted.
+[Closing the Loop, Table 24](https://arxiv.org/pdf/2610.00673v3#page=30)
+uses the same general 2N approximation for other looped models, counting
+repeated layer applications and excluding attention scores.
+[Z.ai's GLM-5.4 description](https://docs.z.ai/guides/llm/glm-5.4) confirms
+that the second pass reuses first-pass indices. Its training comparison
+concerns a 30B experiment.
+
+The following breakdown uses the [pinned Transformers forward](https://github.com/huggingface/transformers/blob/c9a275744daae829fea9af9917d3342a50f50fb3/src/transformers/models/glm_loop/modeling_glm_loop.py#L398-L445).
+The linear projections include the vocabulary head, 106 layer visits,
+103 MoE calls and 21 indexers. The implementation expands the first KV bank
+again on the second visit and computes both attention products over both banks.
+
+| Work per input token with all logits | MAC-equivalents |
+| --- | ---: |
+| Linear projections, including the head | 54,475,042,816 |
+| Extra prefix KV projection on 28 visits | 411,041,792 |
+| Attention score and value products | 562,036,736 |
+| Indexer score and head-weight products | 11,096,064 |
+| Normalizations | 3,188,352 |
+| **Total** | **55,462,405,760** |
+
+The published N can be reconstructed from its active-parameter table as
+`41,250,542,594 + 28 × 506,346,240`. Despite the site's stated exclusion
+of embedding lookups, this arithmetic retains 951,582,720 input embedding
+entries. Removing those and 1,611,778 non-matrix entries (normalization
+parameters, router corrections and gate biases) gives the linear projection
+row. The remaining rows account for the difference to the measured total.
+
+The equality checks above apply to the tested CUDA kernels. In a small CPU
+GLM test on PyTorch 2.16, `no_grad()` decomposed standalone gate RMSNorm into
+elementwise operators and a reduction. Dispatch missed those functional
+RMSNorm calls. Both backends agreed in `inference_mode()`, and counted the
+indexer LayerNorm in both modes.

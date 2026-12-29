@@ -9,8 +9,12 @@ from torch.utils._python_dispatch import TorchDispatchMode
 
 from .utils import prRed
 from .vision.basic_hooks import is_rms_norm
-from .vision.calc_func import calculate_conv_macs, normalization_macs, rms_norm_macs
-
+from .vision.calc_func import (
+    calculate_conv_macs,
+    layer_norm_macs,
+    normalization_macs,
+    rms_norm_macs,
+)
 
 MAC_RULES = {}
 
@@ -61,10 +65,10 @@ def _batch_norm(args, out, module):
     return normalization_macs(x.numel(), weight, bias, training, x.size(1))
 
 
-@_register("native_layer_norm")
+@_register("layer_norm", "native_layer_norm")
 def _layer_norm(args, out, module):
-    # The second output contains one mean per normalization group.
-    return normalization_macs(args[0].numel(), args[2], args[3], True, out[1].numel())
+    # Inference mode can expose layer_norm with omitted affine arguments.
+    return layer_norm_macs(*args[:4])
 
 
 @_register("native_group_norm")

@@ -172,8 +172,9 @@ or mapping of inputs. If both mappings supply the same name, Python raises
 - Parameters include frozen and unused weights. Shared parameters count once
   for the whole model. Per-layer counts include each layer's own subtree.
 - The default `ModuleHook` backend counts dense matrix products (`@`, `matmul`, `mm`, `bmm`, `addmm`),
-  functional linear projections, RMSNorm and scaled dot-product attention in modules
-  without a registered rule. Use `count_functional=False` for module rules only.
+  functional linear projections, LayerNorm, RMSNorm and scaled dot-product
+  attention in modules without a registered rule. Use `count_functional=False`
+  for module rules only.
   A custom rule for a composite module should cover the entire module.
 - Attention counts both dense products even for causal or masked inputs.
   `nn.MultiheadAttention` also includes its projections. These estimates exclude
@@ -313,6 +314,10 @@ definitions. The arithmetic estimates below are THOP's reporting convention.
 - InstanceNorm uses one group per sample and channel (also for unbatched inputs).
   Its default `track_running_stats=False` computes input statistics in eval mode;
   enabling running statistics uses the first row of the table during profiling.
+- A subclass that inherits `nn.LayerNorm.forward` uses the LayerNorm module
+  rule. For overrides such as GLM's FP32 indexer, ModuleHook counts the
+  `F.layer_norm`, `torch.layer_norm` or `torch.native_layer_norm` calls that
+  actually run. Dispatch handles both `layer_norm` and `native_layer_norm`.
 - Both backends support `torch.nn.RMSNorm` and Transformers' `LlamaRMSNorm`
   and `GlmLoopRMSNorm`. The two Transformers classes normalize each token
   over the last dimension, with one group per token.

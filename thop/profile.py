@@ -229,6 +229,14 @@ def _profile(
             rule = custom_ops.get(cls)
             if not dispatch and cls not in custom_ops:
                 rule = count_rms_norm if is_rms_norm(module) else register_hooks.get(cls)
+                # An override may skip normalization or run it multiple times.
+                # Let the functional counter observe those calls individually.
+                if (
+                    rule is None
+                    and isinstance(module, nn.LayerNorm)
+                    and cls.forward is nn.LayerNorm.forward
+                ):
+                    rule = count_normalization
             if cls not in reported and (not dispatch or rule is not None):
                 if rule is not None and (verbose or report_missing):
                     action = "Customize" if cls in custom_ops else "Register"

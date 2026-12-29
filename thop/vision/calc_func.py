@@ -72,6 +72,12 @@ def normalization_macs(numel, weight, bias, input_stats, groups):
     return flops / 2
 
 
+def layer_norm_macs(x, normalized_shape, weight=None, bias=None):
+    """One normalization group per index outside the normalized dimensions."""
+    groups = l_prod(x.shape[:-len(normalized_shape)])
+    return normalization_macs(x.numel(), weight, bias, True, groups)
+
+
 def rms_norm_macs(numel, weight, groups):
     """Count squares, means, normalization and optional learned scaling."""
     if not numel:

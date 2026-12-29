@@ -110,7 +110,7 @@ def parse_args(description, config_help):
     return args
 
 
-def run(args, model_cls, *, full_calls, selective_calls, prepare=None):
+def run(args, model_cls, *, full_calls, selective_calls, prepare=None, verify=None):
     print(torch.cuda.get_device_name(), torch.__version__, transformers.__version__)
     ids = torch.arange(100, 228, device="cuda").unsqueeze(0)
     inputs = {"input_ids": ids, "attention_mask": torch.ones_like(ids), "use_cache": False}
@@ -122,12 +122,16 @@ def run(args, model_cls, *, full_calls, selective_calls, prepare=None):
         expected = selective_calls if selective else full_calls
         for keep in (0, 1):
             inputs["logits_to_keep"] = keep
+            results = {}
             for backend in ("TorchDispatchMode", "ModuleHook"):
                 result = measure(model, inputs, backend, selective, args.runs, expected)
+                results[backend] = result
                 if not selective:
                     references[backend, keep] = result
                 elif references:
                     assert result == references[backend, keep], (backend, keep)
+            if verify is not None:
+                verify(model, inputs, results, selective)
         del model
         gc.collect()
         torch.cuda.empty_cache()

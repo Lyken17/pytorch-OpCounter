@@ -6,7 +6,6 @@ from torch import nn
 
 from thop import profile
 
-
 BATCH_NORMS = [
     (nn.BatchNorm1d, (2, 3, 4)),
     (nn.BatchNorm2d, (2, 3, 2, 2)),
@@ -64,6 +63,61 @@ def test_layernorm_reduction_groups(profiler, shape, normalized_shape, options, 
     actual, params = profiler(model, (torch.ones(shape),), verbose=False)
     assert actual == expected
     assert params == sum(p.numel() for p in model.parameters())
+
+
+@pytest.mark.parametrize("backend", ["ModuleHook", "TorchDispatchMode"])
+@pytest.mark.parametrize("inference", [False, True])
+def test_layernorm_overridden_forward(backend, inference):
+    class FloatNorm(nn.LayerNorm):
+        def forward(self, x):
+            y = nn.functional.layer_norm(
+                x.float(), self.normalized_shape, self.weight.float(), self.bias.float(), self.eps
+            )
+            return y.to(x.dtype)
+
+    class Bypass(nn.LayerNorm):
+        def forward(self, x):
+            return x
+
+    def custom(module, inputs, output):
+        module.total_ops += 7
+
+    model = nn.Sequential(FloatNorm(128), Bypass(128))
+    inputs = (torch.ones(1, 128, 128, dtype=torch.bfloat16),)
+    opts = {"backend": backend, "verbose": False}
+    # One GLM indexer normalization costs 7 * 16,384 / 2 + 128 MACs.
+    with torch.inference_mode(inference):
+        assert profile(model, inputs, ret_layer_info=True, **opts) == (
+            57_472, 512, {"0": (57_472, 256, {}), "1": (0, 256, {})}
+        )
+        assert profile(model, inputs, custom_ops={FloatNorm: custom}, **opts) == (7, 512)
+
+
+@pytest.mark.parametrize("backend", ["ModuleHook", "TorchDispatchMode"])
+@pytest.mark.parametrize("inference", [False, True])
+def test_functional_layer_norm_ownership(backend, inference):
+    class Inherited(nn.LayerNorm):
+        pass
+
+    class Norms(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.norm = Inherited(4)
+            self.bias = nn.Parameter(torch.ones(3, 4))
+
+        def forward(self, x):
+            x = self.norm(x)
+            x = nn.functional.layer_norm(x, (4,))
+            x, _, _ = torch.native_layer_norm(x, (4,), self.norm.weight, None, 1e-5)
+            return torch.layer_norm(input=x, normalized_shape=(3, 4), bias=self.bias)
+
+    inputs = (torch.ones(2, 3, 4),)
+    model = Norms()
+    # The inherited module owns 90 MACs. The functional calls add 66, 78 and 74.
+    with torch.inference_mode(inference):
+        assert profile(model, inputs, backend=backend, verbose=False) == (308, 20)
+        if backend == "ModuleHook":
+            assert profile(model, inputs, count_functional=False, verbose=False) == (90, 20)
 
 
 @pytest.mark.parametrize(

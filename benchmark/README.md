@@ -61,8 +61,8 @@ optimized profiles against each backend's baseline down to individual layers.
 
 | Backend | Full forward | Skip 62 blocks | Skip and allocate selectively | MAC-based ops in all three runs |
 | --- | ---: | ---: | ---: | ---: |
-| ModuleHook | 140.26 ms | 16.90 ms | 15.98 ms | 3,304,574,681,088 |
-| TorchDispatchMode | 155.15 ms | 16.07 ms | 16.39 ms | 3,304,832,237,568 |
+| ModuleHook | 115.14 ms | 16.65 ms | 17.40 ms | 3,304,574,681,088 |
+| TorchDispatchMode | 168.18 ms | 17.37 ms | 17.48 ms | 3,304,832,237,568 |
 | Peak allocated CUDA memory | 51.061 GiB | 51.061 GiB | 7.107 GiB | |
 
 Times are medians of 21 CUDA-synchronized `profile` calls after a warmup,
@@ -129,10 +129,10 @@ synchronized profile calls after warmup, excluding model initialization.
 
 | Backend | Logits positions | MAC-based ops in both modes | Full (40 layers) | Selective (11 layers) | Speedup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| TorchDispatchMode | 128 | 2,139,988,426,752 | 2.584 s | 0.717 s | 3.60× |
-| ModuleHook | 128 | 2,139,552,219,136 | 1.834 s | 0.516 s | 3.55× |
-| TorchDispatchMode | 1 | 2,055,925,399,552 | 2.730 s | 0.712 s | 3.83× |
-| ModuleHook | 1 | 2,055,489,191,936 | 1.840 s | 0.579 s | 3.18× |
+| TorchDispatchMode | 128 | 2,139,988,426,752 | 2.957 s | 0.816 s | 3.62× |
+| ModuleHook | 128 | 2,139,552,219,136 | 1.859 s | 0.536 s | 3.47× |
+| TorchDispatchMode | 1 | 2,055,925,399,552 | 3.111 s | 0.831 s | 3.74× |
+| ModuleHook | 1 | 2,055,489,191,936 | 2.023 s | 0.537 s | 3.77× |
 
 Peak allocated CUDA memory fell from 41.951 GiB to 32.946 GiB (21.5%) with
 selective allocation. The backend difference of 436,207,616 ops comes from
@@ -191,10 +191,10 @@ RTX PRO 6000 Blackwell Server Edition, PyTorch 2.16.0+cu132 and Transformers
 
 | Backend | Logits positions | MAC-based ops in both modes | Full (106 calls) | Selective (8 calls) | Speedup |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| TorchDispatchMode | 128 | 7,099,187,937,280 | 6.765 s | 0.374 s | 18.09× |
-| ModuleHook | 128 | 7,099,187,937,280 | 5.210 s | 0.298 s | 17.48× |
-| TorchDispatchMode | 1 | 6,978,336,931,840 | 6.774 s | 0.378 s | 17.92× |
-| ModuleHook | 1 | 6,978,336,931,840 | 5.277 s | 0.299 s | 17.65× |
+| TorchDispatchMode | 128 | 7,099,187,937,280 | 7.454 s | 0.446 s | 16.71× |
+| ModuleHook | 128 | 7,099,187,937,280 | 5.032 s | 0.310 s | 16.23× |
+| TorchDispatchMode | 1 | 6,978,336,931,840 | 7.428 s | 0.454 s | 16.36× |
+| ModuleHook | 1 | 6,978,336,931,840 | 5.138 s | 0.314 s | 16.36× |
 
 Peak allocated CUDA memory fell from 53.995 GiB to 24.388 GiB (54.8%) with
 selective allocation. Both backends count the same 21 indexer LayerNorm
@@ -254,8 +254,28 @@ entries. Removing those and 1,611,778 non-matrix entries (normalization
 parameters, router corrections and gate biases) gives the linear projection
 row. The remaining rows account for the difference to the measured total.
 
-The equality checks above apply to the tested CUDA kernels. In a small CPU
-GLM test on PyTorch 2.16, `no_grad()` decomposed standalone gate RMSNorm into
-elementwise operators and a reduction. Dispatch missed those functional
-RMSNorm calls. Both backends agreed in `inference_mode()`, and counted the
-indexer LayerNorm in both modes.
+### Small GLM on CPU
+
+The CPU regression uses a randomly initialized `GlmLoopForCausalLM` with
+4 prelude layers, 8 loop layers and 2 final layers. It processes one sequence
+of 12 tokens at hidden width 32 with eager attention and experts, cache
+disabled and all logits retained. Each row uses the same model for both
+backends, full and repeated profiling, and both `no_grad()` and
+`inference_mode()`. All eight layer reports per row match exactly.
+
+| Loop passes | Previous dispatch MACs under `no_grad()` | MACs now, both backends | Parameters | PyTorch matrix FLOPs + normalization FLOPs |
+| ---: | ---: | ---: | ---: | ---: |
+| 2 | 3,626,472 | 3,627,648 | 202,954 | 7,145,280 + 110,016 = 7,255,296 |
+| 3 | 5,021,160 | 5,022,924 | 202,987 | 9,898,560 + 147,288 = 10,045,848 |
+| 4 | 6,415,848 | 6,418,200 | 203,020 | 12,651,840 + 184,560 = 12,836,400 |
+
+On PyTorch 2.16, CPU `no_grad()` decomposes each functional gate RMSNorm.
+Dispatch now counts the unweighted normalization once per pass, adding
+`12 × (3 × 32 / 2 + 1) = 588` MAC-equivalents. The parameter counts stay
+unchanged. The independent check above gives exactly twice the new MAC
+totals for all three models. To reproduce the backend comparison, use the
+pinned Transformers source above. The test skips when `glm_loop` is unavailable.
+
+```bash
+PYTHONPATH="$root/tf:$PWD" python -m pytest -q tests/test_repeated.py -k glm_loop_cpu
+```

@@ -261,6 +261,8 @@ def _profile(
                     module.register_forward_hook(counter.leave, always_call=True).remove
                 )
 
+        if dispatch:
+            cleanup.enter_context(counter.rms_norm)
         if counter is not None:
             cleanup.enter_context(counter)
         with torch.no_grad():

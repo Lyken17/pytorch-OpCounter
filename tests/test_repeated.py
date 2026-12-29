@@ -222,6 +222,41 @@ def test_qwen_hybrid_decoder(backend):
     assert profile(model, inputs, repeat_blocks=True, **options) == full
 
 
+@pytest.mark.parametrize("cycles", [2, 3, 4])
+def test_glm_loop_cpu(cycles):
+    glm = pytest.importorskip("transformers.models.glm_loop.modeling_glm_loop")
+    config = glm.GlmLoopTextConfig(
+        vocab_size=256, hidden_size=32, intermediate_size=64, moe_intermediate_size=16,
+        num_hidden_layers=14, num_attention_heads=4, num_key_value_heads=4,
+        n_routed_experts=4, num_experts_per_tok=2, kv_lora_rank=12, q_lora_rank=16,
+        qk_rope_head_dim=8, v_head_dim=16, qk_nope_head_dim=8,
+        index_n_heads=2, index_head_dim=16, index_topk=4,
+        loop_prelude_layers=4, loop_layers=8, loop_coda_layers=2, loop_cycles=cycles,
+        loop_swa_window=4, pad_token_id=0, eos_token_id=2,
+        rope_parameters={"rope_type": "default", "rope_theta": 10000.0, "mrope_section": [1, 1, 2]},
+    )
+    model = glm.GlmLoopForCausalLM._from_config(
+        config, attn_implementation="eager", experts_implementation="eager"
+    ).eval()
+    # Match the sequence length to the KV rank to exercise same-shaped masks and keys.
+    ids = torch.arange(12).unsqueeze(0)
+    inputs = {"input_ids": ids, "attention_mask": torch.ones_like(ids), "use_cache": False}
+    options = {"verbose": False, "ret_layer_info": True}
+    reference = None
+    for mode in (torch.no_grad, torch.inference_mode):
+        with mode():
+            for backend in ("ModuleHook", "TorchDispatchMode"):
+                full = profile(model, inputs, backend=backend, **options)
+                if reference is None:
+                    reference = full
+                assert full == reference
+                assert profile(model, inputs, backend=backend, repeat_blocks=True, **options) == full
+    # The text model itself normalizes each cycle input before calling its gate.
+    total, _, children = reference[2]["model"]
+    gate_norms = total - sum(child[0] for child in children.values())
+    assert gate_norms == cycles * ids.numel() * (3 * config.hidden_size / 2 + 1)
+
+
 @pytest.mark.parametrize("backend", ["ModuleHook", "TorchDispatchMode"])
 @pytest.mark.parametrize("architecture", ["llama", "gpt2", "bert"])
 def test_auto_transformer_stack(architecture, backend):

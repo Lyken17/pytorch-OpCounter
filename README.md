@@ -318,13 +318,18 @@ definitions. The arithmetic estimates below are THOP's reporting convention.
   rule. For overrides such as GLM's FP32 indexer, ModuleHook counts the
   `F.layer_norm`, `torch.layer_norm` or `torch.native_layer_norm` calls that
   actually run. Dispatch handles both `layer_norm` and `native_layer_norm`.
-- Both backends support `torch.nn.RMSNorm` and Transformers' `LlamaRMSNorm`
-  and `GlmLoopRMSNorm`. The two Transformers classes normalize each token
-  over the last dimension, with one group per token.
+- Both backends support `nn.RMSNorm`, `F.rms_norm`, `torch.rms_norm` and
+  Transformers' `LlamaRMSNorm` and `GlmLoopRMSNorm`. The two Transformers
+  classes normalize over the last dimension, with one group per token.
   Squaring, computing the mean and normalizing each cost `N` FLOPs. Adding
   epsilon and taking the reciprocal square root cost `2G` FLOPs. A learned
-  weight adds `N` multiplications. Dispatch counts the fused operator or
-  charges the decomposed rule once at the mean inside these modules.
+  weight adds `N` multiplications. Dispatch counts a native or fused RMSNorm
+  directly. When PyTorch decomposes it, as on CPU under `no_grad()`, dispatch
+  charges the same cost once at the mean inside the RMSNorm call. Unrelated
+  mean-square reductions do not count as RMSNorm. A `TorchFunctionMode`
+  tracks the arguments of functional RMSNorm calls. This adds Python overhead
+  during profiling, including on CUDA. THOP suspends this observer inside
+  standard `nn.MultiheadAttention` to preserve its native fast path.
 - Only existing affine parameters contribute. For example, LayerNorm with
   `bias=False` adds the weight multiplication but no bias addition. Empty inputs
   contribute zero; small reductions can produce half-integer MAC-equivalents.

@@ -5,8 +5,10 @@ from math import prod
 
 import torch
 from torch import nn
+from torch.overrides import TorchFunctionMode
 from torch.utils._python_dispatch import TorchDispatchMode
 
+from .functional import RMS_NORM_FUNCTIONS, rms_norm_args
 from .utils import prRed
 from .vision.basic_hooks import is_rms_norm
 from .vision.calc_func import (
@@ -144,6 +146,22 @@ def _rnn_layer(args, out, module):
     return x.size(0) * x.size(1) * (weight_ih.numel() + weight_hh.numel())
 
 
+class _RMSNormContext(TorchFunctionMode):
+    """Keep the functional call visible while PyTorch decomposes it."""
+
+    call = None
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        if func not in RMS_NORM_FUNCTIONS:
+            return func(*args, **kwargs)
+        self.call = args, kwargs
+        try:
+            return func(*args, **kwargs)
+        finally:
+            self.call = None
+
+
 class DispatchCounter(TorchDispatchMode):
     """Charge each operator once to the innermost active module."""
 
@@ -153,6 +171,8 @@ class DispatchCounter(TorchDispatchMode):
         self.verbose = verbose
         self.report_missing = report_missing
         self.reported = set()
+        self.rms_norm = _RMSNormContext()
+        self.resume_depth = None
         self.stack = []
         self.override_depth = 0
         self.macs = defaultdict(int)
@@ -172,10 +192,21 @@ class DispatchCounter(TorchDispatchMode):
             candidates = (p for p in paths if p.startswith(prefix))
             path = min(candidates, key=lambda p: p.count("."), default=path)
         self.stack.append((module, path))
+        # The native attention fast path requires no active TorchFunctionMode
+        # and is the only implementation that accepts nested tensors.
+        if (
+            type(module).forward is nn.MultiheadAttention.forward
+            and torch.overrides._get_current_function_mode() is self.rms_norm
+        ):
+            self.rms_norm.__exit__(None, None, None)
+            self.resume_depth = len(self.stack)
         if module in self.overrides:
             self.override_depth += 1
 
     def leave(self, module, inputs, output):
+        if self.resume_depth == len(self.stack):
+            self.rms_norm.__enter__()
+            self.resume_depth = None
         self.stack.pop()
         if module in self.overrides:
             self.override_depth -= 1
@@ -197,6 +228,11 @@ class DispatchCounter(TorchDispatchMode):
             return out
 
         packet = getattr(func, "overloadpacket", func)
+        # CPU can decompose functional RMSNorm under no_grad. Use its single
+        # reduction to run the same rule as a native call, even outside a norm module.
+        if self.rms_norm.call is not None and packet is torch.ops.aten.mean:
+            packet = torch.ops.aten.rms_norm
+            args = rms_norm_args(*self.rms_norm.call)
         rule = MAC_RULES.get(packet)
         if (self.verbose or self.report_missing) and packet not in self.reported:
             if rule is not None:

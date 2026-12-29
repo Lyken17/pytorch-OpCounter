@@ -172,3 +172,23 @@ def test_unrelated_mean_square_is_not_rms_norm():
             return x.square().mean(-1, keepdim=True)
 
     assert profile(MeanSquare(), (torch.ones(2, 4),), backend="TorchDispatchMode") == (0, 0)
+
+
+@pytest.mark.skipif(not hasattr(F, "rms_norm"), reason="Requires functional RMSNorm")
+@pytest.mark.filterwarnings("ignore:The PyTorch API of nested tensors")
+def test_nested_attention_followed_by_functional_rms_norm():
+    class Block(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.attention = nn.MultiheadAttention(4, 2, batch_first=True)
+
+        def forward(self, x):
+            y, _ = self.attention(x, x, x)
+            return F.rms_norm(y.unbind()[0], (4,))
+
+    x = torch.nested.nested_tensor([torch.ones(2, 4), torch.ones(4, 4)])
+    # Four projections per token, two attention products per sequence and
+    # one unweighted normalization of the first two tokens.
+    macs, params, layers = profile(Block(), (x,), backend="TorchDispatchMode", ret_layer_info=True)
+    assert (macs, params) == (558, 80)
+    assert layers["attention"][:2] == (544, 80)

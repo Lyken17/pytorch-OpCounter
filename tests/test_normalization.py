@@ -203,7 +203,9 @@ def test_glm_loop_rms_norm(profiler, monkeypatch):
 
 
 @pytest.mark.skipif(not hasattr(nn.functional, "rms_norm"), reason="Requires functional RMSNorm")
-def test_functional_rms_norm_ownership():
+@pytest.mark.parametrize("backend", ["ModuleHook", "TorchDispatchMode"])
+@pytest.mark.parametrize("mode", [torch.no_grad, torch.inference_mode])
+def test_functional_rms_norm_ownership(backend, mode):
     class Gates(nn.Module):
         def __init__(self):
             super().__init__()
@@ -215,8 +217,35 @@ def test_functional_rms_norm_ownership():
             x = nn.functional.rms_norm(x, (4,))
             return torch.rms_norm(input=x, normalized_shape=(3, 4), weight=self.weight)
 
+    def custom(module, inputs, output):
+        module.total_ops += 7
+
+    model = nn.Sequential(Gates())
     inputs = (torch.ones(2, 3, 4),)
-    model = Gates()
-    # The module owns 54 MACs, then two functional calls cost 42 and 50.
-    assert profile(model, inputs, verbose=False) == (146, 16)
-    assert profile(model, inputs, verbose=False, count_functional=False) == (54, 16)
+    opts = {"backend": backend, "verbose": False}
+    # The child owns 54 MACs. Its parent adds the two functional calls (42 and 50).
+    with mode():
+        assert profile(model, inputs, **opts) == (146, 16)
+        assert profile(model, inputs, ret_layer_info=True, **opts) == (
+            146, 16, {"0": (146, 16, {"norm": (54, 4, {})})}
+        )
+        assert profile(model, inputs, custom_ops={Gates: custom}, **opts) == (7, 16)
+        if backend == "ModuleHook":
+            assert profile(model, inputs, count_functional=False, **opts) == (54, 16)
+
+
+@pytest.mark.skipif(not hasattr(torch.ops.aten, "rms_norm"), reason="Requires aten.rms_norm")
+@pytest.mark.parametrize("backend", ["ModuleHook", "TorchDispatchMode"])
+def test_rms_norm_context_is_local_to_the_call(backend):
+    class Block(nn.Module):
+        def forward(self, x):
+            with torch.inference_mode(False), torch.no_grad():
+                y = torch.ops.aten.rms_norm(x, [4])
+                with pytest.raises(RuntimeError):
+                    torch.ops.aten.rms_norm.default(input=y, normalized_shape=[5])
+                return y.square().mean(-1)
+
+    inputs = (torch.ones(2, 4),)
+    with torch.inference_mode():
+        # Only the first call normalizes two groups of four elements.
+        assert profile(Block(), inputs, backend=backend, verbose=False) == (14, 0)

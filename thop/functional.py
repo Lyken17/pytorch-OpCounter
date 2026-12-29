@@ -10,7 +10,13 @@ from torch.overrides import TorchFunctionMode
 from .vision.calc_func import layer_norm_macs, rms_norm_macs
 
 _LAYER_NORM = (F.layer_norm, torch.layer_norm, torch.native_layer_norm)
-_RMS_NORM = (getattr(F, "rms_norm", None), getattr(torch, "rms_norm", None))
+_ATEN_RMS_NORM = getattr(torch.ops.aten, "rms_norm", None)
+RMS_NORM_FUNCTIONS = {
+    getattr(F, "rms_norm", None),
+    getattr(torch, "rms_norm", None),
+    _ATEN_RMS_NORM,
+    getattr(_ATEN_RMS_NORM, "default", None),
+}
 
 _MATMUL = {
     torch.matmul,
@@ -21,6 +27,14 @@ _MATMUL = {
     torch.Tensor.mm,
     torch.Tensor.bmm,
 }
+
+
+def rms_norm_args(args, kwargs):
+    """Normalize the Python and ATen call signatures for counting."""
+    x = args[0] if args else kwargs["input"]
+    shape = args[1] if len(args) > 1 else kwargs["normalized_shape"]
+    weight = args[2] if len(args) > 2 else kwargs.get("weight")
+    return x, shape, weight
 
 
 class FunctionalCounter(TorchFunctionMode):
@@ -59,9 +73,8 @@ class FunctionalCounter(TorchFunctionMode):
             weight = args[2] if len(args) > 2 else kwargs.get("weight")
             bias = args[3] if len(args) > 3 else kwargs.get("bias")
             macs = layer_norm_macs(x, shape, weight, bias)
-        elif func in _RMS_NORM:
-            x, shape = arg(0, "input"), arg(1, "normalized_shape")
-            weight = args[2] if len(args) > 2 else kwargs.get("weight")
+        elif func in RMS_NORM_FUNCTIONS:
+            x, shape, weight = rms_norm_args(args, kwargs)
             macs = rms_norm_macs(x.numel(), weight, prod(x.shape[:-len(shape)]))
         else:
             return result

@@ -54,9 +54,9 @@ def count_normalization(m, x, y):
         return
 
     if isinstance(m, nn.LayerNorm):
-        input_stats = True
-        groups = numel // prod(m.normalized_shape)
-    elif isinstance(m, nn.modules.instancenorm._InstanceNorm):
+        m.total_ops += layer_norm_macs(x, m.normalized_shape, m.weight, m.bias)
+        return
+    if isinstance(m, nn.modules.instancenorm._InstanceNorm):
         input_stats = m.training or not m.track_running_stats
         spatial_dims = m._get_no_batch_dim() - 1
         groups = numel // prod(x.shape[-spatial_dims:])
@@ -68,16 +68,17 @@ def count_normalization(m, x, y):
 
 
 def is_rms_norm(module):
-    # Transformers is optional, and older supported PyTorch versions lack RMSNorm.
+    # Match known implementations without importing the optional Transformers package.
+    # Other RMSNorm variants can omit the weight or use a different affine rule.
     cls = type(module)
-    return cls is getattr(nn, "RMSNorm", None) or (
-        cls.__name__ == "LlamaRMSNorm"
-        and cls.__module__ == "transformers.models.llama.modeling_llama"
-    )
+    return cls is getattr(nn, "RMSNorm", None) or (cls.__module__, cls.__name__) in {
+        ("transformers.models.llama.modeling_llama", "LlamaRMSNorm"),
+        ("transformers.models.glm_loop.modeling_glm_loop", "GlmLoopRMSNorm"),
+    }
 
 
 def count_rms_norm(m, x, y):
-    # Llama normalizes the last dimension. nn.RMSNorm can reduce several.
+    # The Transformers modules normalize the last dimension. nn.RMSNorm can reduce several.
     x = x[0]
     normalized_shape = getattr(m, "normalized_shape", x.shape[-1:])
     groups = prod(x.shape[:-len(normalized_shape)])

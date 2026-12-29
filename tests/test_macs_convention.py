@@ -1,16 +1,19 @@
 """Dense MAC counts exclude separate bias additions; legacy names stay usable."""
 
+from functools import partial
+
 import pytest
 import torch
 from torch import nn
 from torch.nn import functional as F
 
-from thop import profile
+from thop import profile, profile_origin
 from thop.vision.calc_func import calculate_conv_macs, calculate_conv2d_flops
 
 
 @pytest.mark.parametrize("addition", ["operator", "inplace", "torch"])
-def test_issue_221_residual_additions_are_excluded(profiler, addition):
+@pytest.mark.parametrize("backend", ["ModuleHook", "TorchDispatchMode", "origin"])
+def test_issue_221_residual_additions(backend, addition):
     class Residual(nn.Module):
         def __init__(self):
             super().__init__()
@@ -25,16 +28,20 @@ def test_issue_221_residual_additions_are_excluded(profiler, addition):
                 return torch.add(out, x)
             return out + x
 
-    # 32 outputs * 2 input channels; the 32 residual additions are excluded.
-    assert profiler(Residual(), (torch.ones(1, 2, 4, 4),), verbose=False) == (64, 4)
+    profiler = profile_origin if backend == "origin" else partial(profile, backend=backend)
+    # Dispatch adds 32 scalar additions / 2 to the 64 convolution MACs.
+    expected = 80 if backend == "TorchDispatchMode" else 64
+    assert profiler(Residual(), (torch.ones(1, 2, 4, 4),), verbose=False) == (expected, 4)
 
 
-def test_issue_221_resnet_basic_block(profiler):
+@pytest.mark.parametrize("backend", ["ModuleHook", "TorchDispatchMode"])
+def test_issue_221_resnet_basic_block(backend):
     resnet = pytest.importorskip("torchvision.models.resnet")
     block = resnet.BasicBlock(2, 2)
     # Two 3x3 convolutions (576 each) and two affine evaluation BatchNorms
-    # (64 each). ReLU and the 32-element residual addition contribute zero.
-    assert profiler(block, (torch.ones(1, 2, 4, 4),), verbose=False) == (1280, 80)
+    # (64 each), plus 16 MAC-equivalents for the residual sum in dispatch.
+    expected = 1296 if backend == "TorchDispatchMode" else 1280
+    assert profile(block, (torch.ones(1, 2, 4, 4),), backend=backend, verbose=False) == (expected, 80)
 
 
 @pytest.mark.parametrize(

@@ -108,7 +108,8 @@ def profile(
     omit some scalar FLOPs. Pass model keyword arguments via kwargs.
 
     ModuleHook uses module rules and optional functional counting.
-    TorchDispatchMode attributes executed operators to the innermost module.
+    TorchDispatchMode attributes executed operators to the innermost module,
+    including same-shape floating tensor additions at output.numel() / 2.
     A custom module rule owns its whole subtree in either backend.
     """
     if backend not in ("ModuleHook", "TorchDispatchMode"):

@@ -172,3 +172,38 @@ def test_unrelated_mean_square_is_not_rms_norm():
             return x.square().mean(-1, keepdim=True)
 
     assert profile(MeanSquare(), (torch.ones(2, 4),), backend="TorchDispatchMode") == (0, 0)
+
+
+@pytest.mark.parametrize("kind", ["out", "broadcast", "scalar", "integer", "empty"])
+def test_residual_add_rule_scope(kind):
+    class Add(nn.Module):
+        def forward(self, x):
+            if kind == "out":
+                return torch.add(x, x, out=torch.empty_like(x))
+            if kind == "broadcast":
+                return x + x[0]
+            if kind == "scalar":
+                return x + 1
+            return x + x
+
+    x = torch.ones(0 if kind == "empty" else 2, 3,
+                   dtype=torch.int64 if kind == "integer" else torch.float32)
+    expected = 3 if kind == "out" else 0
+    assert profile(Add(), (x,), backend="TorchDispatchMode", verbose=False) == (expected, 0)
+
+
+def test_residual_add_attribution_and_custom_override():
+    class Add(nn.Module):
+        def forward(self, x):
+            return x + x
+
+    model = nn.Sequential(Add())
+    inputs = (torch.ones(3),)
+    assert profile(model, inputs, backend="TorchDispatchMode", ret_layer_info=True) == (
+        1.5, 0, {"0": (1.5, 0, {})}
+    )
+
+    def custom(module, inputs, output):
+        module.total_ops += 7
+
+    assert profile(model, inputs, backend="TorchDispatchMode", custom_ops={Add: custom}) == (7, 0)

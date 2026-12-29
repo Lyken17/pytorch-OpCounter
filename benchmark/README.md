@@ -137,3 +137,69 @@ synchronized profile calls after warmup, excluding model initialization.
 Peak allocated CUDA memory fell from 41.951 GiB to 32.946 GiB (21.5%) with
 selective allocation. The backend difference of 436,207,616 ops comes from
 eight functional `einsum` calls in the indexers that only dispatch counts.
+
+## GLM-5.4
+
+[GLM-5.4](https://huggingface.co/zai-org/GLM-5.4-BF16) has 78 physical
+decoder layers. Layers 26–53 run twice. On the second visit, attention reads
+the first visit's keys, values and Top-K indices and uses a longer context.
+Simply doubling the first visit's MACs would miscount this work.
+
+The [benchmark](repeated_glm.py) uses the original Transformers forward.
+With `repeat_blocks=True`, THOP selects layers 0, 3 and 6 as representatives
+and executes them in the order 0, 0, 3, 6, 6, 3, 6, 3. The first two calls
+differ because only the second receives previous Top-K indices. The last four
+calls measure the two MoE structures on both visits to the loop. THOP assigns
+the resulting costs to the physical layers that requested them.
+
+The script compares the entire per-layer report, including submodules, against
+a 106-call full forward. Both modes count 744,032,920,834 logical parameters,
+including the vision encoder. The Transformers model excludes the extra MTP
+prediction layer. The benchmark uses synthetic BF16 weights with a single bank
+of 256 distinct routed experts shared across layers. Each token uses eight
+routed experts and one shared expert. Both modes keep the full tensor shapes.
+
+### Reproduce
+
+Use a CUDA environment with the Transformers dependencies installed. These
+commands pin the [official configuration](https://huggingface.co/zai-org/GLM-5.4-BF16/blob/a546af7b525aac32187222e5fcff6a67ed960a08/config.json)
+and [Transformers PR #52355](https://github.com/huggingface/transformers/pull/52355).
+Run them from the THOP root after reviewing the upstream code.
+
+```bash
+root=$(mktemp -d)
+mkdir "$root/tf"
+hf=https://huggingface.co/zai-org/GLM-5.4-BF16/resolve/a546af7b525aac32187222e5fcff6a67ed960a08
+src=https://codeload.github.com/huggingface/transformers/tar.gz/c9a275744daae829fea9af9917d3342a50f50fb3
+curl -fsSL "$hf/config.json" -o "$root/config.json"
+curl -fsSL "$src" | tar -xz -C "$root/tf" --strip-components=2 --wildcards '*/src/transformers/*'
+PYTHONPATH="$root/tf:$PWD" python -m benchmark.repeated_glm --config "$root" --runs 3
+```
+
+Use `--selective-only` to skip the full baseline. Both output settings
+process one sequence of 128 text tokens, with eager attention, eager experts
+and the generation cache disabled. Only the vocabulary projection changes.
+The timings measure profiling with synthetic weights and shared storage.
+They exclude initialization and do not represent production inference speed.
+
+### Results
+
+All four comparisons matched the full run down to individual submodules.
+Times are medians of three synchronized profile calls after warmup on an
+RTX PRO 6000 Blackwell Server Edition, PyTorch 2.16.0+cu132 and Transformers
+5.28.0.dev0.
+
+| Backend | Logits positions | MAC-based ops in both modes | Full (106 calls) | Selective (8 calls) | Speedup |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| TorchDispatchMode | 128 | 7,099,187,937,280 | 6.677 s | 0.384 s | 17.39× |
+| ModuleHook | 128 | 7,099,186,730,368 | 5.230 s | 0.301 s | 17.38× |
+| TorchDispatchMode | 1 | 6,978,336,931,840 | 6.867 s | 0.393 s | 17.47× |
+| ModuleHook | 1 | 6,978,335,724,928 | 5.223 s | 0.304 s | 17.18× |
+
+Peak allocated CUDA memory fell from 53.995 GiB to 24.388 GiB (54.8%) with
+selective allocation. Both backends now count 425 calls to `GlmLoopRMSNorm`,
+adding 404,542,592 MAC-equivalents to each result. ModuleHook also picks up
+two functional RMSNorm calls before the loop gates, adding 2,359,552 more.
+Dispatch already counted those calls. The remaining difference comes from 21
+indexer LayerNorm calls that only dispatch counts, or `21 × 57,472 = 1,206,912`
+MAC-equivalents.

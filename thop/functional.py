@@ -1,10 +1,15 @@
-"""Dense matrix MACs outside module rules, excluding bias adds and scaling."""
+"""Functional MAC-based estimates outside registered module rules."""
 
 from collections import defaultdict
+from math import prod
 
 import torch
 from torch.nn import functional as F
 from torch.overrides import TorchFunctionMode
+
+from .vision.calc_func import rms_norm_macs
+
+_RMS_NORM = (getattr(F, "rms_norm", None), getattr(torch, "rms_norm", None))
 
 _MATMUL = {
     torch.matmul,
@@ -48,6 +53,10 @@ class FunctionalCounter(TorchFunctionMode):
             query, key = arg(0, "query"), arg(1, "key")
             # Q @ K.T and probabilities @ V, including grouped query heads.
             macs = (query.numel() + result.numel()) * key.size(-2)
+        elif func in _RMS_NORM:
+            x, shape = arg(0, "input"), arg(1, "normalized_shape")
+            weight = args[2] if len(args) > 2 else kwargs.get("weight")
+            macs = rms_norm_macs(x.numel(), weight, prod(x.shape[:-len(shape)]))
         else:
             return result
         self.macs[self.stack[-1]] += macs

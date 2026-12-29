@@ -172,7 +172,7 @@ or mapping of inputs. If both mappings supply the same name, Python raises
 - Parameters include frozen and unused weights. Shared parameters count once
   for the whole model. Per-layer counts include each layer's own subtree.
 - The default `ModuleHook` backend counts dense matrix products (`@`, `matmul`, `mm`, `bmm`, `addmm`),
-  functional linear projections and scaled dot-product attention in modules
+  functional linear projections, RMSNorm and scaled dot-product attention in modules
   without a registered rule. Use `count_functional=False` for module rules only.
   A custom rule for a composite module should cover the entire module.
 - Attention counts both dense products even for causal or masked inputs.
@@ -205,28 +205,39 @@ error lists the candidate paths. Pass an explicit path such as
 `repeat_blocks="encoder.layer"` to select one. Omit the option or pass
 `False` for a full forward.
 
-THOP compares the module trees, public scalar and tuple settings, and shapes
-and dtypes of parameters and buffers. It runs the first block of each group
-and checks the inputs at the remaining positions. For
+THOP groups layers by module tree, public scalar and tuple settings, and the
+shapes and dtypes of parameters and buffers. The first layer in each group
+serves as its representative. For
 [Qwen3.8-27B](https://huggingface.co/Qwen/Qwen3.8-27B/blob/main/config.json),
 the decoder cost is `48 × block[0] + 16 × block[3]`. The embedding, final norm
-and output projection run normally. `ret_layer_info=True` reports every original
-layer. Parameter counts include the entire model and preserve weight sharing.
+and output projection run normally.
 
-Each repeated block must run once and take its hidden tensor first or as
+Layers can run multiple times, even when only part of the stack loops. THOP
+tracks the visit number of **each physical layer**. It measures the representative
+again for a new visit or a different input signature, such as a second pass
+with extra keys and values. `ret_layer_info=True` sums the visits under each
+original layer. Parameters count once across visits and tied weights.
+
+Each repeated layer must run at least once, with its representative called
+first in the group. The block must take its hidden tensor first or as
 `hidden_states=`. Its first output must preserve the hidden tensor's shape,
 dtype and device. A block can also return auxiliary state, for example
 `(hidden, mix, selected_indices, None)`. THOP preserves tuple, named tuple,
 list and dict structure. For each auxiliary tensor it looks for the identical
 input object, then a unique auxiliary input with matching shape, dtype and
-device. A skipped call uses **its own inputs** to rebuild the result. Ambiguous
-or unmatched state raises an error.
+device. Skipped calls pass through their own matching inputs. For fresh
+outputs without a matching input, THOP uses zeros for floating-point tensors
+and copies the representative's discrete values to preserve valid indices.
+Keyword inputs named `mask` or ending in `_mask` require an exact alias to
+pass through. Ambiguous matches and unmatched views into inputs raise an error.
 
 Layers can read shared mappings, including `UserDict`. Layers that write
 shared state must be structurally distinct so they run normally. Repeated
 blocks must treat their inputs as read-only. THOP checks for changes to
 containers and tensor versions, but tensors created in `torch.inference_mode()`
-have no version counter. Skipping changes activation values, so use the
+have no version counter. With explicit `cache=None`, THOP treats integer
+`cache_idx` and `*_cache_idx` keywords as slot identifiers and ignores their
+values when comparing calls. Skipping changes activation values, so use the
 default full pass when tensor values or layer indices can change the work,
 when using a generation cache, or when side effects matter. Do not run the
 model concurrently while THOP temporarily substitutes blocks.
@@ -236,9 +247,9 @@ model on `meta` and initialize only the visible modules inside
 `thop.repeated.representative_blocks(model)`. This uses the same automatic
 selection. If you specify a path, pass it to both the context manager and
 `profile`. The remaining weights stay on `meta`.
-See the [Qwen](benchmark/README.md#repeated-decoder-blocks) and
-[DeepSeek](benchmark/README.md#deepseek-v41-flash) benchmarks for comparisons
-with full profiling.
+See the [Qwen](benchmark/README.md#repeated-decoder-blocks),
+[DeepSeek](benchmark/README.md#deepseek-v41-flash) and
+[GLM](benchmark/README.md#glm-54) benchmarks for comparisons with full profiling.
 
 ## CLIP parameters and profiling devices
 
@@ -302,8 +313,9 @@ definitions. The arithmetic estimates below are THOP's reporting convention.
 - InstanceNorm uses one group per sample and channel (also for unbatched inputs).
   Its default `track_running_stats=False` computes input statistics in eval mode;
   enabling running statistics uses the first row of the table during profiling.
-- Both backends support `torch.nn.RMSNorm` and Transformers' `LlamaRMSNorm`.
-  Each normalized block forms one group. Llama uses one group per token.
+- Both backends support `torch.nn.RMSNorm` and Transformers' `LlamaRMSNorm`
+  and `GlmLoopRMSNorm`. The two Transformers classes normalize each token
+  over the last dimension, with one group per token.
   Squaring, computing the mean and normalizing each cost `N` FLOPs. Adding
   epsilon and taking the reciprocal square root cost `2G` FLOPs. A learned
   weight adds `N` multiplications. Dispatch counts the fused operator or

@@ -1,6 +1,6 @@
 """Opt-in extrapolation for fixed-shape decoder stacks."""
 
-from collections import Counter
+from collections import Counter, defaultdict
 from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
 from inspect import signature
@@ -141,6 +141,7 @@ class _BlockInputs:
 
     def __init__(self, args, kwargs):
         self.values = {}
+        self.cache_disabled = kwargs.get("cache", ...) is None
         self.metadata = self._describe((args, kwargs), ())
         self.hidden = (0, 0) if args else (1, "hidden_states")
         if not isinstance(self.values.get(self.hidden), torch.Tensor):
@@ -148,6 +149,12 @@ class _BlockInputs:
 
     def _describe(self, value, path):
         if isinstance(value, _SCALARS):
+            # With caching off, a cache slot identifies the call site only.
+            if (
+                self.cache_disabled and type(value) is int and len(path) == 2 and path[0] == 1
+                and (path[1] == "cache_idx" or path[1].endswith("_cache_idx"))
+            ):
+                return int
             return type(value), value
         if len(path) >= 2:
             self.values[path] = value
@@ -168,8 +175,19 @@ class _BlockInputs:
         }
         return self.metadata, versions
 
+    def _state_candidates(self, value):
+        for path, tensor in self.values.items():
+            if path == self.hidden or not isinstance(tensor, torch.Tensor):
+                continue
+            # A square attention mask can match a projected key when the
+            # sequence length equals the key width. Masks need an exact alias.
+            if path[0] == 1 and (path[1] == "mask" or path[1].endswith("_mask")):
+                continue
+            if _tensor_meta(tensor) == _tensor_meta(value):
+                yield path
+
     def bind_output(self, value, first=True):
-        """Build accessors for future calls without retaining any activations."""
+        """Reconstruct the output of another call with matching input metadata."""
         if first and isinstance(value, torch.Tensor):
             if _tensor_meta(value) != _tensor_meta(self.values[self.hidden]):
                 raise ValueError("Repeated blocks must preserve hidden shape, dtype and device")
@@ -182,18 +200,29 @@ class _BlockInputs:
             if not matches and isinstance(value, torch.Tensor):
                 # A projected state can be new storage. Only pass it through
                 # when one auxiliary input has the same tensor metadata.
-                matches = [
-                    path for path, x in self.values.items()
-                    if path != self.hidden and isinstance(x, torch.Tensor)
-                    and _tensor_meta(x) == _tensor_meta(value)
-                ]
+                matches = list(self._state_candidates(value))
             if len(matches) == 1:
                 return itemgetter(matches[0])
-            if matches or isinstance(value, torch.Tensor):
+            if matches:
                 raise ValueError("Repeated block output needs a unique matching state input")
+            if isinstance(value, torch.Tensor):
+                # A newly projected state (e.g. a KV pair for the next pass)
+                # can have no input counterpart. Never guess how to reproduce
+                # a view into an input, which would lose its alias semantics.
+                if any(
+                    isinstance(x, torch.Tensor) and x.untyped_storage() is value.untyped_storage()
+                    for x in self.values.values()
+                ):
+                    raise ValueError("Cannot reconstruct a view of a repeated block input")
+                if value.is_floating_point():
+                    shape, dtype, device = _tensor_meta(value)
+                    return lambda current: torch.zeros(shape, dtype=dtype, device=device)
+                # Keep discrete indices valid and isolate each consumer.
+                template = value.detach().clone()
+                return lambda current: template.clone()
 
         # The first output is the hidden state. Rebuild the outer structure
-        # while reading all leaves from the skipped call, not the measured one.
+        # with the skipped call's own inputs wherever state passes through.
         if isinstance(value, (tuple, list)) and value:
             items = [self.bind_output(v, first and i == 0) for i, v in enumerate(value)]
             cls = type(value)
@@ -206,73 +235,95 @@ class _BlockInputs:
         raise ValueError(f"Unsupported repeated block output {type(value).__name__}")
 
 
-class _Skip(nn.Module):
-    def __init__(self, observed, representative):
+class _BlockGroup:
+    """Measure one physical block for each distinct call within a visit."""
+
+    def __init__(self, block, read_cost):
+        self.block = block
+        self.read_cost = read_cost
+        self.observed = defaultdict(list)
+        self.previous = {}
+        self.signature = signature(block.forward)
+
+    def run(self, visit, args, kwargs):
+        inputs = _BlockInputs(args, kwargs)
+        cases = self.observed[visit]
+        hidden = _tensor_meta(inputs.values[inputs.hidden])
+        for expected, metadata, recipe, costs in cases:
+            if hidden != expected:
+                raise ValueError("Repeated blocks must have matching hidden-state metadata")
+            if inputs.metadata == metadata:
+                return recipe(inputs.values), costs
+
+        # A new visit can use a different mask, state or branch. Measure it
+        # on the resident block even when the loop starts at a skipped index.
+        bound = self.signature.bind(*args, **kwargs)
+        bound.apply_defaults()
+        options = {**bound.arguments, **kwargs}
+        if options.get("use_cache") or any(
+            options.get(key) is not None for key in ("cache", "past_key_value", "past_key_values")
+        ):
+            raise ValueError("Repeated blocks require use_cache=False and no cache")
+        snapshot = inputs.snapshot()
+        output = self.block(*args, **kwargs)
+        if snapshot != _BlockInputs(args, kwargs).snapshot():
+            raise ValueError("Repeated blocks cannot mutate shared inputs")
+
+        # Both backends accumulate direct costs. Only the increase belongs
+        # to this call, including any rule on the block itself.
+        costs = {}
+        for name, module in self.block.named_modules():
+            total = self.read_cost(module)
+            costs[name] = total - self.previous.get(name, 0)
+            self.previous[name] = total
+        cases.append((hidden, inputs.metadata, inputs.bind_output(output), costs))
+        return output, costs
+
+
+class _BlockCalls(nn.Module):
+    """Keep separate visit counts and submodule totals for each physical layer."""
+
+    def __init__(self, group, first):
         super().__init__()
-        self.observed = observed
-        self.index = representative
-        self.called = False
+        self.group = group
+        # Register the shared representative exactly once for profiler hooks.
+        self.block = group.block if first else None
+        self.visits = 0
+        self.costs = Counter()
 
     def forward(self, *args, **kwargs):
-        inputs = _BlockInputs(args, kwargs)
-        if self.called or self.index not in self.observed:
-            raise ValueError("Repeated blocks must run once in order")
-        expected, recipe = self.observed[self.index]
-        if inputs.metadata != expected:
-            raise ValueError("Repeated blocks must have matching input metadata")
-        self.called = True
-        return recipe(inputs.values)
+        if self.block is None and not self.group.observed:
+            raise ValueError("The representative block must run at least once before its copies")
+        output, costs = self.group.run(self.visits, args, kwargs)
+        self.visits += 1
+        self.costs.update(costs)
+        return output
 
 
 @contextmanager
-def _skip_repeats(model, path, custom_ops, verbose):
-    """Keep list indices intact so each representative gets its own mask."""
+def _skip_repeats(model, path, custom_ops, verbose, read_cost):
+    """Keep list indices intact so every call gets its own mask and state."""
     path, blocks, repeats = _groups(model, path)
     if verbose:
-        print(f"[INFO] Profiling {len(blocks) - len(repeats)} of {len(blocks)} blocks in {path}.")
+        print(f"[INFO] Using {len(blocks) - len(repeats)} of {len(blocks)} blocks in {path} as representatives.")
     if custom_ops and repeats:
         for name, module in model.named_modules():
             ancestor = not name or path == name or path.startswith(name + ".")
             if ancestor and type(module) in custom_ops:
                 raise ValueError("A custom rule above repeated blocks would see a partial model")
 
-    observed = {}
-
-    def monitor(index):
-        def before(module, args, kwargs):
-            nonlocal snapshot
-            if index in observed:
-                raise ValueError("Each representative block must run once")
-            # Detect positional and default cache arguments before the first
-            # block can mutate them. Also check keys accepted via **kwargs.
-            bound = signature(module.forward).bind(*args, **kwargs)
-            bound.apply_defaults()
-            options = {**bound.arguments, **kwargs}
-            if options.get("use_cache") or any(
-                options.get(key) is not None for key in ("cache", "past_key_value", "past_key_values")
-            ):
-                raise ValueError("Repeated blocks require use_cache=False and no cache")
-            snapshot = _BlockInputs(args, kwargs).snapshot()
-
-        def after(module, args, kwargs, output):
-            inputs = _BlockInputs(args, kwargs)
-            if snapshot != inputs.snapshot():
-                raise ValueError("Repeated blocks cannot mutate shared inputs")
-            observed[index] = inputs.metadata, inputs.bind_output(output)
-
-        snapshot = None
-        return before, after
-
+    groups = {i: _BlockGroup(blocks[i], read_cost) for i in set(repeats.values())}
+    calls = {}
     with ExitStack() as cleanup:
-        for index in set(repeats.values()):
-            block = blocks[index]
-            before, after = monitor(index)
-            cleanup.callback(block.register_forward_pre_hook(before, with_kwargs=True).remove)
-            cleanup.callback(block.register_forward_hook(after, with_kwargs=True).remove)
-        for i, index in repeats.items():
+        for group in groups.values():
+            # Release state templates and the reference back to dispatch hooks.
+            cleanup.callback(group.observed.clear)
+            cleanup.callback(setattr, group, "read_cost", None)
+        for i in groups.keys() | repeats.keys():
             cleanup.callback(blocks.__setitem__, i, blocks[i])
-            blocks[i] = _Skip(observed, index)
-        # named_children() uses strings for ModuleList indices.
-        yield blocks, {str(i): str(index) for i, index in repeats.items()}
-        if any(not blocks[i].called for i in repeats):
-            raise ValueError("Each repeated block must run once")
+            group = groups[repeats.get(i, i)]
+            calls[str(i)] = _BlockCalls(group, i in groups)
+            blocks[i] = calls[str(i)]
+        yield blocks, calls
+        if any(not layer.visits for layer in calls.values()):
+            raise ValueError("Each repeated block must run at least once")

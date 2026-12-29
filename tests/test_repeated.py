@@ -346,3 +346,138 @@ def test_unsafe_state_outputs_restore_model(problem):
         profile(model, (torch.ones(2, 4),), repeat_blocks=True)
     assert [(m, m.training) for m in model.modules()] == modules
     assert all(not m._forward_hooks and not m._forward_pre_hooks for m, _ in modules)
+
+
+@pytest.mark.parametrize("backend", ["ModuleHook", "TorchDispatchMode"])
+@pytest.mark.parametrize("details", [False, True])
+def test_partial_loop_measures_each_visit_and_signature(backend, details):
+    calls = []
+
+    class Layer(nn.Module):
+        def __init__(self, layer_idx):
+            super().__init__()
+            self.layer_idx = layer_idx
+            self.proj = nn.Linear(4, 4, bias=False)
+            self.keys = nn.Linear(4, 2, bias=False)
+
+        def forward(self, x, *, cache, loop_cache_idx, attention_mask, local_mask, previous, extra):
+            calls.append((self.layer_idx, previous is not None, extra))
+            if previous is not None:
+                keys, indices = previous
+                assert keys is not attention_mask and keys is not local_mask
+                x = x + (keys @ keys.mT) @ x.index_select(0, indices)
+            if extra:
+                x = self.proj(x)
+            return self.proj(x), (self.keys(x), torch.arange(len(x)))
+
+    class Loop(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.stages = nn.ModuleList(Layer(i) for i in range(6))
+
+        def forward(self, x):
+            state = {}
+            # Both masks happen to have the same shape as the projected keys.
+            masks = {"attention_mask": x.new_zeros(2, 2), "local_mask": x.new_ones(2, 2)}
+            # Only the middle three layers run three times. The representative
+            # itself runs once in the original model, before the loop starts.
+            order = [0, 1, 2, 3, 4, 2, 3, 4, 2, 3, 4, 5]
+            for step, i in enumerate(order):
+                x, state[i] = self.stages[i](
+                    x, cache=None, loop_cache_idx=step, previous=state.get(i), extra=i == 1, **masks
+                )
+            return x
+
+    model = Loop()
+    inputs = (torch.ones(2, 4),)
+    opts = {"backend": backend, "ret_layer_info": details, "verbose": False}
+    full = profile(model, inputs, **opts)
+    # 12 calls to the two projections, one extra projection, six attention pairs.
+    assert full[:2] == (12 * 48 + 32 + 6 * 24, 6 * 24)
+    assert len(calls) == 12
+    calls.clear()
+    for layer in model.stages[1:]:
+        layer.to("meta")
+    assert profile(model, inputs, repeat_blocks=True, **opts) == full
+    assert calls == [(0, False, False), (0, False, True), (0, True, False), (0, True, False)]
+    if details:
+        layers = full[2]["stages"][2]
+        assert [entry[0] for entry in layers.values()] == [48, 80, 192, 192, 192, 48]
+
+
+@pytest.mark.parametrize("backend", ["ModuleHook", "TorchDispatchMode"])
+def test_repeated_discrete_state_isolated_from_consumers(backend):
+    class Layer(nn.Module):
+        def forward(self, x):
+            return x, torch.tensor([0])
+
+    class Stack(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList([Layer(), Layer(), Layer()])
+
+        def forward(self, x):
+            for layer in self.layers:
+                x, indices = layer(x)
+                x = x.index_select(0, indices)
+                indices.add_(10)
+            return x
+
+    assert profile(Stack(), (torch.ones(1, 2),), backend=backend, repeat_blocks=True) == (0, 0)
+
+
+@pytest.mark.parametrize("backend", ["ModuleHook", "TorchDispatchMode"])
+def test_loop_custom_rule_preserves_visit_ownership(backend):
+    class Layer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(4, 4)
+
+        def forward(self, x, cache_idx):
+            return self.proj(x) if cache_idx else x
+
+    class Stack(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList([Layer(), Layer(), Layer()])
+
+        def forward(self, x):
+            for i in (0, 1, 2, 1, 2):
+                x = self.layers[i](x, cache_idx=i % 2)
+            return x
+
+    def count(module, inputs, output):
+        module.total_ops += 5 + inputs[1]
+
+    model = Stack()
+    inputs = (torch.ones(2, 4),)
+    for rules, expected in [({}, 64), ({Layer: count}, 27)]:
+        opts = {"backend": backend, "ret_layer_info": True, "custom_ops": rules, "verbose": False}
+        full = profile(model, inputs, **opts)
+        assert full[:2] == (expected, 60)
+        assert profile(model, inputs, repeat_blocks=True, **opts) == full
+
+
+@pytest.mark.parametrize("backend", ["ModuleHook", "TorchDispatchMode"])
+def test_late_cache_argument_rejected_and_loop_restored(backend):
+    class Layer(nn.Module):
+        def forward(self, x, use_cache=False):
+            assert not use_cache
+            return x
+
+    class Loop(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = nn.ModuleList([Layer(), Layer()])
+
+        def forward(self, x):
+            x = self.layers[1](self.layers[0](x))
+            return self.layers[1](x, True)
+
+    model = Loop()
+    model.layers[0].eval()
+    original = [(m, m.training) for m in model.modules()]
+    with pytest.raises(ValueError, match="use_cache=False"):
+        profile(model, (torch.ones(1, 2),), backend=backend, repeat_blocks=True)
+    assert [(m, m.training) for m in model.modules()] == original
+    assert all(not m._forward_hooks and not m._forward_pre_hooks for m, _ in original)

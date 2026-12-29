@@ -1,8 +1,6 @@
 import warnings
-from collections import Counter
 from collections.abc import Mapping
 from contextlib import ExitStack
-from copy import deepcopy
 from inspect import signature
 
 import torch
@@ -115,8 +113,9 @@ def profile(
     A custom module rule owns its whole subtree in either backend.
 
     Set repeat_blocks=True to discover a fixed-shape stack or pass a ModuleList
-    path to select one explicitly. THOP runs one block per structure and passes
-    through hidden states and matching auxiliary inputs on skipped calls.
+    path to select one explicitly. THOP runs one representative per structure
+    for each visit and input signature. It sums visits for each physical layer
+    and passes through hidden states and matching auxiliary inputs on skips.
     Repeated blocks must not mutate shared state or change cost based on values
     or layer indices. The default runs every block.
     """
@@ -190,13 +189,25 @@ def _profile(
     counts = {}
     reported = set()
     dispatch = backend == "TorchDispatchMode"
+
+    def read_cost(module, path=None):
+        if dispatch:
+            # Repeated subtrees have a unique path while their hooks are active.
+            if path is None:
+                path = counter.paths[module][0]
+            return counter.macs.get(path, 0)
+        ops = counts[module].item() if module in counts else 0
+        if counter is not None:
+            ops += counter.macs.get(module, 0)
+        return ops
+
     with ExitStack() as cleanup:
         blocks, repeats = None, {}
         if repeat_blocks is not None and repeat_blocks is not False:
             from .repeated import _skip_repeats
 
             blocks, repeats = cleanup.enter_context(
-                _skip_repeats(model, repeat_blocks, custom_ops, verbose)
+                _skip_repeats(model, repeat_blocks, custom_ops, verbose, read_cost)
             )
 
         if dispatch:
@@ -263,18 +274,13 @@ def _profile(
 
     # Module hooks accumulate by instance. Dispatch tracks the actual call path.
     visited = set()
-    copies = Counter(repeats.values())
 
-    def collect(module, path=""):
-        if dispatch:
-            ops = counter.macs.get(path, 0)
-        else:
+    def collect(module, path="", costs=None):
+        if costs is None and not dispatch:
             if module in visited:
                 return 0, {}
             visited.add(module)
-            ops = counts[module].item() if module in counts else 0
-            if counter is not None:
-                ops += counter.macs.get(module, 0)
+        ops = read_cost(module, path) if costs is None else costs[path]
         layers = {}
         if not dispatch and module in counts and (
             type(module) in custom_ops or not isinstance(module, (nn.Sequential, nn.ModuleList))
@@ -282,16 +288,16 @@ def _profile(
             return ops, layers
         for name, child in module.named_children():
             if module is blocks and name in repeats:
-                if ret_layer_info:
-                    layers[name] = deepcopy(layers[repeats[name]])
-                continue
-            child_ops, children = collect(child, f"{path}.{name}" if path else name)
+                # Reuse the representative's rule ownership with this physical
+                # layer's accumulated visit costs. Count restored parameters once.
+                layer = repeats[name]
+                child_ops, children = collect(layer.group.block, costs=layer.costs)
+            else:
+                child_ops, children = collect(child, f"{path}.{name}" if path else name, costs)
             # A child can also run directly, outside its parent's override.
             if dispatch and module in counts and not child_ops:
                 continue
-            # Scale only the block cost. The layer tree keeps per-call values
-            # and parameters come from the restored model, including ties.
-            ops += child_ops * (1 + copies[name]) if module is blocks else child_ops
+            ops += child_ops
             if ret_layer_info:
                 params = sum(p.numel() for p in child.parameters())
                 layers[name] = (child_ops, params, children)

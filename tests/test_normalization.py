@@ -126,3 +126,43 @@ def test_mixed_normalization_layer_report():
 def test_rms_norm(profiler, shape, normalized_shape, affine, expected):
     model = nn.RMSNorm(normalized_shape, elementwise_affine=affine)
     assert profiler(model, (torch.ones(shape),), verbose=False) == expected
+
+
+def test_glm_loop_rms_norm(profiler, monkeypatch):
+    # Exercise the decomposed GLM rule even on Transformers releases without glm_loop.
+    class GlmLoopRMSNorm(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = nn.Parameter(torch.ones(4))
+
+        def forward(self, x):
+            scale = torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
+            return self.weight * (x * scale)
+
+    norm = GlmLoopRMSNorm()
+    inputs = (torch.ones(2, 3, 4),)
+    # A matching class name outside Transformers must not trigger this rule.
+    assert profiler(norm, inputs, verbose=False) == (0, 4)
+    monkeypatch.setattr(GlmLoopRMSNorm, "__module__", "transformers.models.glm_loop.modeling_glm_loop")
+    # Two calls each cost 2 * 24 + 6 MACs, with one shared weight.
+    assert profiler(nn.Sequential(norm, norm), inputs, verbose=False) == (108, 4)
+
+
+@pytest.mark.skipif(not hasattr(nn.functional, "rms_norm"), reason="Requires functional RMSNorm")
+def test_functional_rms_norm_ownership():
+    class Gates(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.norm = nn.RMSNorm(4)
+            self.weight = nn.Parameter(torch.ones(3, 4))
+
+        def forward(self, x):
+            x = self.norm(x)
+            x = nn.functional.rms_norm(x, (4,))
+            return torch.rms_norm(input=x, normalized_shape=(3, 4), weight=self.weight)
+
+    inputs = (torch.ones(2, 3, 4),)
+    model = Gates()
+    # The module owns 54 MACs, then two functional calls cost 42 and 50.
+    assert profile(model, inputs, verbose=False) == (146, 16)
+    assert profile(model, inputs, verbose=False, count_functional=False) == (54, 16)

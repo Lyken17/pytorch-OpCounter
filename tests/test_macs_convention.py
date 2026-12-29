@@ -9,6 +9,34 @@ from thop import profile
 from thop.vision.calc_func import calculate_conv_macs, calculate_conv2d_flops
 
 
+@pytest.mark.parametrize("addition", ["operator", "inplace", "torch"])
+def test_issue_221_residual_additions_are_excluded(profiler, addition):
+    class Residual(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv = nn.Conv2d(2, 2, 1, bias=False)
+
+        def forward(self, x):
+            out = self.conv(x)
+            if addition == "inplace":
+                out += x
+                return out
+            if addition == "torch":
+                return torch.add(out, x)
+            return out + x
+
+    # 32 outputs * 2 input channels; the 32 residual additions are excluded.
+    assert profiler(Residual(), (torch.ones(1, 2, 4, 4),), verbose=False) == (64, 4)
+
+
+def test_issue_221_resnet_basic_block(profiler):
+    resnet = pytest.importorskip("torchvision.models.resnet")
+    block = resnet.BasicBlock(2, 2)
+    # Two 3x3 convolutions (576 each) and two affine evaluation BatchNorms
+    # (64 each). ReLU and the 32-element residual addition contribute zero.
+    assert profiler(block, (torch.ones(1, 2, 4, 4),), verbose=False) == (1280, 80)
+
+
 @pytest.mark.parametrize(
     "inputs,outputs,weights,groups,expected",
     [

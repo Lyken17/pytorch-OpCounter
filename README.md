@@ -104,6 +104,23 @@ Llama-7B runs two RMSNorms per decoder layer and one final RMSNorm. With
 
 ## MACs, FLOPs and bias additions
 
+### Are ResNet residual additions counted? (issue #221)
+
+No. Residual additions such as `out += identity`, `out + identity` and
+`torch.add(out, identity)` contribute zero to the default estimate. This applies
+to both `ModuleHook` and `TorchDispatchMode`, and to `profile_origin`.
+ResNet's convolutions and supported normalization and pooling layers still
+contribute their usual counts. For an elementwise residual sum, the separate
+scalar addition count is `out.numel()`; those additions are not MACs.
+
+If you need an estimate that includes residual additions, supply a `custom_ops`
+rule for the residual block. That rule must count the entire block, including
+its convolutions and other operations: a composite custom rule replaces the
+counts inside the block. Doubling the default total does not recover omitted
+residual additions or give a complete scalar FLOPs count.
+
+### Counting convention
+
 The first value from `profile` / `profile_origin`, conventionally named `macs`,
 is a **MAC-based operation estimate**. The second is the number of unique model
 parameters. A MAC is a multiply-accumulate operation; scalar FLOPs count
